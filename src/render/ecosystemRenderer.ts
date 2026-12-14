@@ -28,6 +28,9 @@ interface VisualCreature {
   scaleY: number;
   scaleZ: number;
   gaitPhase: number;
+  prevSleep: number;
+  currSleep: number;
+  targetSleep: number;
   r: number;
   g: number;
   b: number;
@@ -645,6 +648,11 @@ export class EcosystemRenderer {
     }
   }
 
+  setNightGlow(nightAmount: number): void {
+    const clamped = Math.max(0, Math.min(1, nightAmount));
+    this.foodMat.emissiveIntensity = 0.24 + 0.44 * clamped;
+  }
+
   getCreatureWorldPosition(id: number, out: THREE.Vector3): boolean {
     const c = this.visualCreatures.get(id);
     if (!c) return false;
@@ -697,6 +705,7 @@ export class EcosystemRenderer {
       const b = creaturesBuf[base + 14];
       const morphRaw = Math.round(creaturesBuf[base + 15]);
       const morph = Math.max(0, Math.min(5, morphRaw)) as CreatureMorph;
+      const sleepAmount = creaturesBuf[base + 17] ?? 0;
 
       aliveIds.add(id);
       const existing = this.visualCreatures.get(id);
@@ -704,9 +713,11 @@ export class EcosystemRenderer {
         existing.prevX = existing.currX;
         existing.prevZ = existing.currZ;
         existing.prevHeading = existing.currHeading;
+        existing.prevSleep = existing.currSleep;
         existing.targetX = x;
         existing.targetZ = z;
         existing.targetHeading = heading;
+        existing.targetSleep = sleepAmount;
         existing.turnVel = shortestAngleDiff(existing.currHeading, heading) / this.stepDuration;
         existing.speed = speed;
         existing.scaleX = scaleX;
@@ -737,6 +748,9 @@ export class EcosystemRenderer {
           scaleY,
           scaleZ,
           gaitPhase,
+          prevSleep: sleepAmount,
+          currSleep: sleepAmount,
+          targetSleep: sleepAmount,
           r,
           g,
           b,
@@ -777,7 +791,9 @@ export class EcosystemRenderer {
       c.currX = c.prevX + (c.targetX - c.prevX) * alpha;
       c.currZ = c.prevZ + (c.targetZ - c.prevZ) * alpha;
       c.currHeading = c.prevHeading + shortestAngleDiff(c.prevHeading, c.targetHeading) * alpha;
-      c.gaitPhase += dt * (2.5 + c.speed * 1.15);
+      c.currSleep = c.prevSleep + (c.targetSleep - c.prevSleep) * alpha;
+      const awakeFactor = 1 - c.currSleep;
+      c.gaitPhase += dt * (2.5 + c.speed * 1.15) * awakeFactor;
 
       const groundY = terrain.sampleHeight(c.currX, c.currZ);
       c.currY = groundY;
@@ -788,16 +804,26 @@ export class EcosystemRenderer {
       const hBack = terrain.sampleHeight(c.currX - sinH * 0.65, c.currZ - cosH * 0.65);
       const terrainPitch = -Math.atan2(hFront - hBack, 1.3) * 0.62;
 
-      const speedFactor = Math.min(1, c.speed / 5.5);
+      const speedFactor = Math.min(1, c.speed / 5.5) * awakeFactor;
       const isBiped = c.morph >= 3;
       const strideBob = Math.abs(Math.sin(c.gaitPhase)) * (isBiped ? 0.14 : 0.08) * speedFactor;
       const yawWiggle = Math.sin(c.gaitPhase) * (isBiped ? 0.075 : 0.05) * speedFactor;
       const sprintLean = isBiped ? 0.09 * speedFactor : 0;
-      const bankRoll = Math.max(-0.28, Math.min(0.28, -c.turnVel * (isBiped ? 0.09 : 0.05)));
+      const bankRoll = Math.max(-0.28, Math.min(0.28, -c.turnVel * (isBiped ? 0.09 : 0.05))) * awakeFactor;
 
-      this.dummy.position.set(c.currX, groundY + strideBob, c.currZ);
-      this.dummy.rotation.set(terrainPitch + sprintLean, c.currHeading + yawWiggle, bankRoll);
-      this.dummy.scale.set(c.scaleX, c.scaleY, c.scaleZ);
+      // Resting curled posture & calm slow breathing pulse during circadian night rest
+      const sleepSink = -0.17 * c.currSleep;
+      const sleepRoll = 0.28 * c.currSleep;
+      const sleepPitch = 0.1 * c.currSleep;
+      const breathPulse = 1 + 0.036 * Math.sin(elapsed * 1.85 + c.id) * c.currSleep;
+
+      this.dummy.position.set(c.currX, groundY + strideBob + sleepSink, c.currZ);
+      this.dummy.rotation.set(
+        terrainPitch + sprintLean + sleepPitch,
+        c.currHeading + yawWiggle,
+        bankRoll + sleepRoll,
+      );
+      this.dummy.scale.set(c.scaleX, c.scaleY * breathPulse, c.scaleZ);
       this.dummy.updateMatrix();
 
       this.tmpColor.setRGB(c.r, c.g, c.b);

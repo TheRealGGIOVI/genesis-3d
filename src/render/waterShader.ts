@@ -1,4 +1,4 @@
-/** Custom GLSL ocean surface with Beer-Lambert depth tint, shoreline foam & Fresnel reflection. */
+/** Custom GLSL ocean surface with Beer-Lambert depth tint, moonlight glint & Arctic frost. */
 
 import * as THREE from "three";
 import { TERRAIN_HEIGHT_MIN, TERRAIN_HEIGHT_SPAN } from "./terrainMesh";
@@ -7,6 +7,7 @@ export interface WaterUniforms {
   [uniform: string]: THREE.IUniform;
   uTime: THREE.IUniform<number>;
   uSunDir: THREE.IUniform<THREE.Vector3>;
+  uLightDir: THREE.IUniform<THREE.Vector3>;
   uSunColor: THREE.IUniform<THREE.Color>;
   uSkyHorizon: THREE.IUniform<THREE.Color>;
   uSkyZenith: THREE.IUniform<THREE.Color>;
@@ -14,6 +15,7 @@ export interface WaterUniforms {
   uWorldSize: THREE.IUniform<number>;
   uHeightMin: THREE.IUniform<number>;
   uHeightSpan: THREE.IUniform<number>;
+  uFrost: THREE.IUniform<number>;
 }
 
 export function createOceanWater(
@@ -26,6 +28,7 @@ export function createOceanWater(
   const uniforms: WaterUniforms = {
     uTime: { value: 0 },
     uSunDir: { value: new THREE.Vector3(0.4, 0.75, 0.5).normalize() },
+    uLightDir: { value: new THREE.Vector3(0.4, 0.75, 0.5).normalize() },
     uSunColor: { value: new THREE.Color(0xfff1dc) },
     uSkyHorizon: { value: new THREE.Color(0x9bd2e8) },
     uSkyZenith: { value: new THREE.Color(0x1f5f9e) },
@@ -33,6 +36,7 @@ export function createOceanWater(
     uWorldSize: { value: worldSize },
     uHeightMin: { value: TERRAIN_HEIGHT_MIN },
     uHeightSpan: { value: TERRAIN_HEIGHT_SPAN },
+    uFrost: { value: 0 },
   };
 
   const geometry = new THREE.PlaneGeometry(460, 460, 128, 128);
@@ -58,6 +62,7 @@ export function createOceanWater(
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform vec3 uSunDir;
+      uniform vec3 uLightDir;
       uniform vec3 uSunColor;
       uniform vec3 uSkyHorizon;
       uniform vec3 uSkyZenith;
@@ -65,11 +70,11 @@ export function createOceanWater(
       uniform float uWorldSize;
       uniform float uHeightMin;
       uniform float uHeightSpan;
+      uniform float uFrost;
 
       varying vec3 vWorldPos;
 
       float waveHeight(vec2 p, float t) {
-        // Non-orthogonal directional swells + subtle noise breakup to avoid regular Moire ripples
         float d1 = dot(p, vec2(0.956, 0.292));
         float d2 = dot(p, vec2(-0.454, 0.891));
         float d3 = dot(p, vec2(0.309, -0.951));
@@ -83,20 +88,18 @@ export function createOceanWater(
       }
 
       void main() {
-        // Compute local heightfield coordinates matching terrainMesh orientation
         vec2 tUv = (vWorldPos.xz + uWorldSize * 0.5) / uWorldSize;
         float inside =
           smoothstep(0.0, 0.05, tUv.x) *
-          smoothstep(1.0, 0.95, tUv.x) *
+          (1.0 - smoothstep(0.95, 1.0, tUv.x)) *
           smoothstep(0.0, 0.05, tUv.y) *
-          smoothstep(1.0, 0.95, tUv.y);
+          (1.0 - smoothstep(0.95, 1.0, tUv.y));
 
         float sampledY = uHeightMin + texture2D(uTerrainHeightTex, clamp(tUv, 0.0, 1.0)).r * uHeightSpan;
         float terrainY = mix(uHeightMin, sampledY, inside);
 
         float depth = max(0.0, vWorldPos.y - terrainY);
 
-        // Attenuate micro-normal strength with distance to eliminate far-field aliasing
         float camDistToFrag = length(cameraPosition - vWorldPos);
         float normalDetail = 1.0 - smoothstep(45.0, 175.0, camDistToFrag);
         float eps = 0.28;
@@ -106,37 +109,42 @@ export function createOceanWater(
         vec3 N = normalize(vec3(((hC - hX) / eps) * normalDetail, 1.0, ((hC - hZ) / eps) * normalDetail));
 
         vec3 V = normalize(cameraPosition - vWorldPos);
-        vec3 L = normalize(uSunDir);
+        vec3 L = normalize(uLightDir);
+        vec3 Sun = normalize(uSunDir);
 
-        // Beer-Lambert sunlit water absorption: turquoise shallows -> deep oceanic slate
-        vec3 shallowColor = vec3(0.18, 0.67, 0.69);
-        vec3 deepColor = vec3(0.025, 0.14, 0.22);
+        vec3 shallowWarm = vec3(0.18, 0.67, 0.69);
+        vec3 shallowFrost = vec3(0.45, 0.72, 0.84);
+        vec3 shallowColor = mix(shallowWarm, shallowFrost, uFrost);
+
+        vec3 deepWarm = vec3(0.025, 0.14, 0.22);
+        vec3 deepFrost = vec3(0.07, 0.20, 0.32);
+        vec3 deepColor = mix(deepWarm, deepFrost, uFrost);
+
         float beer = 1.0 - exp(-depth * 0.62);
         vec3 waterBody = mix(shallowColor, deepColor, beer);
 
-        // Ambient sky tint synced with day/night cycle
-        float dayLight = smoothstep(-0.08, 0.35, L.y);
-        waterBody *= mix(0.28, 1.0, dayLight);
+        // Brighter readable moonlight floor at night so coastline & reefs stay vivid
+        float dayLight = smoothstep(-0.08, 0.35, Sun.y);
+        waterBody *= mix(0.62, 1.0, dayLight);
 
-        // Schlick Fresnel sky reflection
         float cosTheta = max(dot(N, V), 0.0);
         float fresnel = 0.04 + 0.96 * pow(1.0 - cosTheta, 4.2);
         vec3 reflColor = mix(uSkyHorizon, uSkyZenith, 0.32);
         vec3 color = mix(waterBody, reflColor, fresnel * 0.72);
 
-        // Specular sun glint
+        // Specular sun or silver moon glint along active overhead light direction
         vec3 H = normalize(L + V);
-        float spec = pow(max(dot(N, H), 0.0), 140.0) * smoothstep(-0.05, 0.2, L.y);
-        color += uSunColor * spec * 1.15;
+        float glintPower = mix(0.65, 1.15, dayLight);
+        float spec = pow(max(dot(N, H), 0.0), 110.0) * smoothstep(0.02, 0.28, L.y);
+        color += uSunColor * spec * glintPower;
 
-        // Animated organic shoreline foam band
+        // Animated shoreline foam + icy coastal shelf accent under glaciation
         float foamWave = sin(depth * 14.0 - uTime * 2.4 + hC * 9.0) * 0.5 + 0.5;
-        float edgeFoam = (1.0 - smoothstep(0.02, 0.58, depth)) * inside;
-        float foamMask = smoothstep(0.32, 0.72, edgeFoam * 0.85 + foamWave * edgeFoam * 0.45);
-        vec3 foamTint = mix(vec3(0.75, 0.86, 0.90), vec3(0.95, 0.98, 0.99), dayLight);
-        color = mix(color, foamTint, foamMask * 0.85);
+        float edgeFoam = (1.0 - smoothstep(0.02, 0.58 + uFrost * 0.55, depth)) * inside;
+        float foamMask = smoothstep(0.30 - uFrost * 0.12, 0.72, edgeFoam * 0.85 + foamWave * edgeFoam * 0.45);
+        vec3 foamTint = mix(vec3(0.72, 0.84, 0.92), vec3(0.95, 0.98, 0.99), max(dayLight * 0.9, uFrost));
+        color = mix(color, foamTint, foamMask * 0.88);
 
-        // Horizon atmospheric fade so ocean blends seamlessly into sky horizon
         float camDist = length(vWorldPos.xz);
         float horizonFade = smoothstep(105.0, 225.0, camDist);
         color = mix(color, uSkyHorizon, horizonFade);

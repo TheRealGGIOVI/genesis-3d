@@ -3,6 +3,9 @@
 import {
   type BrainConnectionSnapshot,
   type BrainNodeSnapshot,
+  type CatastropheType,
+  type ClimateCrater,
+  type ClimateState,
   CREATURE_STRIDE,
   type CreatureMorph,
   type CreatureRole,
@@ -153,6 +156,8 @@ export interface Creature {
   colorR: number;
   colorG: number;
   colorB: number;
+  sleeping: boolean;
+  sleepAmount: number;
   dead: boolean;
 }
 
@@ -240,6 +245,12 @@ export class EcosystemWorld {
   private births = 0;
   private deaths = 0;
   private maxGeneration = 1;
+  private daylight = 1.0;
+  private activeCatastrophe: CatastropheType = "none";
+  private catastropheTimer = 0;
+  private glaciation = 0;
+  private drought = 0;
+  private crater: ClimateCrater | null = null;
   private readonly history: PopulationSample[] = [];
 
   constructor(terrain: TerrainData, seed = 2048, config: Partial<EcosystemConfig> = {}) {
@@ -442,6 +453,8 @@ export class EcosystemWorld {
       colorR: r,
       colorG: g,
       colorB: b,
+      sleeping: false,
+      sleepAmount: 0,
       dead: false,
     };
     this.creatures.push(creature);
@@ -461,6 +474,86 @@ export class EcosystemWorld {
     return structural;
   }
 
+  setDaylight(value: number): void {
+    this.daylight = clamp(value, 0, 1);
+  }
+
+  getCentralImpactPoint(): LandPoint {
+    let best = this.getLandSpawnPoint(0);
+    let bestDistSq = best.x * best.x + best.z * best.z;
+    for (let i = 1; i < this.landPoints.length; i++) {
+      const p = this.landPoints[i];
+      const dSq = p.x * p.x + p.z * p.z;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  triggerCatastrophe(
+    kind: Exclude<CatastropheType, "none">,
+    impactX?: number,
+    impactZ?: number,
+  ): void {
+    if (kind === "ice_age") {
+      this.activeCatastrophe = "ice_age";
+      this.catastropheTimer = 28;
+    } else if (kind === "drought") {
+      this.activeCatastrophe = "drought";
+      this.catastropheTimer = 26;
+    } else if (kind === "meteor") {
+      const center =
+        impactX !== undefined && impactZ !== undefined
+          ? { x: impactX, z: impactZ }
+          : this.getCentralImpactPoint();
+      this.activeCatastrophe = "meteor";
+      this.catastropheTimer = 22;
+      this.crater = { x: center.x, z: center.z, radius: 22, intensity: 1.0 };
+
+      const innerSq = 13.5 * 13.5;
+      const outerSq = 25 * 25;
+      for (let i = 0; i < this.creatures.length; i++) {
+        const c = this.creatures[i];
+        if (c.dead) continue;
+        const dx = c.x - center.x;
+        const dz = c.z - center.z;
+        const dSq = dx * dx + dz * dz;
+        if (dSq <= innerSq) {
+          c.dead = true;
+          this.deaths++;
+          this.handleCreatureDeath(c);
+        } else if (dSq <= outerSq) {
+          const d = Math.max(0.1, Math.sqrt(dSq));
+          c.energy = Math.max(10, c.energy - 50);
+          c.sleeping = false;
+          c.sleepAmount = 0;
+          c.x = clamp(c.x + (dx / d) * 3.2, -this.terrain.worldSize * 0.47, this.terrain.worldSize * 0.47);
+          c.z = clamp(c.z + (dz / d) * 3.2, -this.terrain.worldSize * 0.47, this.terrain.worldSize * 0.47);
+          c.y = this.terrain.sampleHeight(c.x, c.z);
+        }
+      }
+
+      const wipeFoodSq = 18 * 18;
+      let writeFood = 0;
+      for (let i = 0; i < this.food.length; i++) {
+        const f = this.food[i];
+        const dx = f.x - center.x;
+        const dz = f.z - center.z;
+        if (dx * dx + dz * dz > wipeFoodSq) {
+          this.food[writeFood++] = f;
+        }
+      }
+      this.food.length = writeFood;
+    }
+  }
+
+  clearCatastrophe(): void {
+    this.activeCatastrophe = "none";
+    this.catastropheTimer = 0;
+  }
+
   stepMany(ticks: number, dt = 1 / 30): void {
     for (let i = 0; i < ticks; i++) {
       this.step(dt);
@@ -470,6 +563,30 @@ export class EcosystemWorld {
   step(dt = 1 / 30): void {
     this.tickCount++;
     this.simTime += dt;
+
+    // Update smooth climate catastrophe & recovery curves
+    if (this.catastropheTimer > 0) {
+      this.catastropheTimer = Math.max(0, this.catastropheTimer - dt);
+      if (this.catastropheTimer === 0) {
+        this.activeCatastrophe = "none";
+      }
+    }
+    const targetIce = this.activeCatastrophe === "ice_age" ? 1 : 0;
+    const targetDrought = this.activeCatastrophe === "drought" ? 1 : 0;
+    this.glaciation += (targetIce - this.glaciation) * Math.min(1, dt * 1.45);
+    this.drought += (targetDrought - this.drought) * Math.min(1, dt * 1.45);
+    if (this.crater) {
+      this.crater.intensity = Math.max(0, this.crater.intensity - 0.045 * dt);
+      if (this.crater.intensity <= 0.02) {
+        this.crater = null;
+      }
+    }
+
+    const isNight = this.daylight < 0.36;
+    const effectiveMaxFood =
+      this.config.maxFood <= 0
+        ? 0
+        : Math.max(12, Math.round(this.config.maxFood * (1 - 0.65 * this.drought)));
 
     this.creatureGrid.clear();
     for (let i = 0; i < this.creatures.length; i++) {
@@ -540,6 +657,8 @@ export class EcosystemWorld {
       let closestTargetSq = senseRadius * senseRadius;
       let nearestFood: FoodNode | null = null;
       let nearestPrey: Creature | null = null;
+      let nearestThreatDist = Infinity;
+      let nearestPreyDist = Infinity;
 
       if (isHerb) {
         const nearbyFood = this.foodGrid.queryRadius(c.x, c.z, senseRadius);
@@ -576,7 +695,8 @@ export class EcosystemWorld {
           }
         }
         if (nearestPred) {
-          const threatProx = 1 - clamp(Math.sqrt(closestPredSq) / 20.0, 0, 1);
+          nearestThreatDist = Math.sqrt(closestPredSq);
+          const threatProx = 1 - clamp(nearestThreatDist / 20.0, 0, 1);
           const rel = normalizeAngle(Math.atan2(nearestPred.x - c.x, nearestPred.z - c.z) - c.heading);
           threatAngleSin = Math.sin(rel) * threatProx;
         }
@@ -603,6 +723,7 @@ export class EcosystemWorld {
         }
         if (nearestPrey) {
           targetDist = Math.sqrt(closestTargetSq);
+          nearestPreyDist = targetDist;
           const rel = normalizeAngle(Math.atan2(nearestPrey.x - c.x, nearestPrey.z - c.z) - c.heading);
           targetAngleSin = Math.sin(rel);
           targetAngleCos = Math.cos(rel);
@@ -636,12 +757,32 @@ export class EcosystemWorld {
       const throttleOut = this.outputsBuf[1];
       const reproOut = this.outputsBuf[2];
 
-      c.heading = normalizeAngle(c.heading + turnOut * maxTurn * dt);
+      // Circadian sleep rhythm: peaceful herbivores & sated nocturnal predators curl up at night
+      const safeToRestHerb =
+        isHerb &&
+        isNight &&
+        nearestThreatDist > 13.0 &&
+        c.energy >= 22 &&
+        (throttleOut < 0.35 || this.daylight < 0.24);
+      const safeToRestPred =
+        !isHerb && this.daylight < 0.25 && c.energy > 75 && nearestPreyDist > 14.0;
+      c.sleeping = safeToRestHerb || safeToRestPred;
+      c.sleepAmount += ((c.sleeping ? 1 : 0) - c.sleepAmount) * Math.min(1, dt * (c.sleeping ? 3.5 : 5.0));
 
-      const slope = this.terrain.sampleSlope(c.x, c.z);
-      const slopeFactor = clamp(1.0 - slope * 0.35, 0.52, 1.0);
-      const targetSpeed = maxSpeed * (0.28 + 0.72 * ((throttleOut + 1) * 0.5)) * slopeFactor;
-      c.speed += (targetSpeed - c.speed) * Math.min(1, dt * 8.0);
+      const iceSpeedScale = 1 - 0.18 * this.glaciation;
+      if (c.sleeping) {
+        c.speed += (0 - c.speed) * Math.min(1, dt * 6.0);
+      } else {
+        c.heading = normalizeAngle(c.heading + turnOut * maxTurn * dt);
+        const slope = this.terrain.sampleSlope(c.x, c.z);
+        const slopeFactor = clamp(1.0 - slope * 0.35, 0.52, 1.0);
+        const targetSpeed =
+          maxSpeed *
+          iceSpeedScale *
+          (0.28 + 0.72 * ((throttleOut + 1) * 0.5)) *
+          slopeFactor;
+        c.speed += (targetSpeed - c.speed) * Math.min(1, dt * 8.0);
+      }
 
       let nextX = clamp(c.x + Math.sin(c.heading) * c.speed * dt, -halfBound, halfBound);
       let nextZ = clamp(c.z + Math.cos(c.heading) * c.speed * dt, -halfBound, halfBound);
@@ -673,13 +814,14 @@ export class EcosystemWorld {
       c.z = nextZ;
       c.gaitPhase = (c.gaitPhase + dt * (2.4 + c.speed * 1.15)) % (Math.PI * 2);
 
-      if (isHerb && nearestFood && closestTargetSq <= 1.75 * 1.75) {
+      if (isHerb && !c.sleeping && nearestFood && closestTargetSq <= 1.75 * 1.75) {
         eatenFoodIds.add(nearestFood.id);
         const gained = 30 + 22 * nearestFood.growth;
         c.energy = Math.min(c.maxEnergy, c.energy + gained);
         c.genome.fitness += 12;
       } else if (
         !isHerb &&
+        !c.sleeping &&
         nearestPrey &&
         !nearestPrey.dead &&
         closestTargetSq <= 1.85 * 1.85 &&
@@ -693,9 +835,11 @@ export class EcosystemWorld {
         c.attackCooldown = 0.85;
       }
 
+      const sleepEnergyFactor = c.sleeping ? 0.35 : 1.0;
+      const iceMetabolicFactor = 1.0 + 0.75 * this.glaciation;
       const baseMetabolism = isHerb ? 1.85 : 2.35;
       const moveMetabolism = (isHerb ? 0.04 : 0.05) * c.speed * c.speed;
-      c.energy -= (baseMetabolism + moveMetabolism) * dt;
+      c.energy -= (baseMetabolism + moveMetabolism) * sleepEnergyFactor * iceMetabolicFactor * dt;
       c.genome.fitness += dt * 0.65;
 
       if (c.energy <= 0) {
@@ -793,11 +937,26 @@ export class EcosystemWorld {
       this.creatures.push(newborns[i]);
     }
 
-    const foodDeficit = this.config.maxFood - this.food.length;
+    if (this.drought > 0.25 && this.food.length > effectiveMaxFood) {
+      this.food.length = Math.max(effectiveMaxFood, this.food.length - Math.ceil(dt * 12));
+    }
+
+    const foodDeficit = effectiveMaxFood - this.food.length;
     if (foodDeficit > 0) {
-      const spawnsThisTick = Math.min(foodDeficit, Math.max(1, Math.ceil(foodDeficit * 0.05)));
+      const rateScale = (1 - 0.65 * this.glaciation) * (1 - 0.7 * this.drought);
+      const rawSpawns = Math.ceil(foodDeficit * 0.05 * Math.max(0.15, rateScale));
+      const spawnsThisTick = Math.min(foodDeficit, Math.max(1, rawSpawns));
+      const craterBlockSq =
+        this.crater && this.crater.intensity > 0.25
+          ? Math.pow(this.crater.radius * 0.8, 2)
+          : 0;
       for (let i = 0; i < spawnsThisTick; i++) {
         const spot = this.getLandSpawnPoint();
+        if (craterBlockSq > 0 && this.crater) {
+          const dx = spot.x - this.crater.x;
+          const dz = spot.z - this.crater.z;
+          if (dx * dx + dz * dz < craterBlockSq) continue;
+        }
         this.spawnFood(spot.x, spot.z, 0.25);
       }
     }
@@ -865,6 +1024,8 @@ export class EcosystemWorld {
       colorR: r,
       colorG: g,
       colorB: b,
+      sleeping: false,
+      sleepAmount: 0,
       dead: false,
     };
   }
@@ -1131,6 +1292,7 @@ export class EcosystemWorld {
       speciesId: c.speciesId,
       colorHex: rgbToHex(c.colorR, c.colorG, c.colorB),
       alive,
+      sleeping: c.sleeping,
       generation: c.generation,
       age: c.age,
       energy: Math.max(0, c.energy),
@@ -1198,15 +1360,18 @@ export class EcosystemWorld {
   private computeCensus(): {
     herbivores: number;
     predators: number;
+    sleepingCount: number;
     avgHiddenNodes: number;
   } {
     let herbivores = 0;
     let predators = 0;
+    let sleepingCount = 0;
     let totalHidden = 0;
     for (let i = 0; i < this.creatures.length; i++) {
       const c = this.creatures[i];
       if (c.role === "herbivore") herbivores++;
       else predators++;
+      if (c.sleeping) sleepingCount++;
       let h = 0;
       for (let j = 0; j < c.genome.nodes.length; j++) {
         if (c.genome.nodes[j].type === "hidden") h++;
@@ -1217,6 +1382,7 @@ export class EcosystemWorld {
     return {
       herbivores,
       predators,
+      sleepingCount,
       avgHiddenNodes: total > 0 ? totalHidden / total : 0,
     };
   }
@@ -1238,8 +1404,26 @@ export class EcosystemWorld {
     }
   }
 
+  private getClimateState(): ClimateState {
+    const intensity =
+      this.activeCatastrophe === "ice_age"
+        ? this.glaciation
+        : this.activeCatastrophe === "drought"
+          ? this.drought
+          : this.crater?.intensity ?? 0;
+    return {
+      active: this.activeCatastrophe,
+      intensity,
+      remainingSec: this.catastropheTimer,
+      glaciation: this.glaciation,
+      drought: this.drought,
+      crater: this.crater ? { ...this.crater } : null,
+      daylight: this.daylight,
+    };
+  }
+
   getStats(): EcosystemStats {
-    const { herbivores, predators, avgHiddenNodes } = this.computeCensus();
+    const { herbivores, predators, sleepingCount, avgHiddenNodes } = this.computeCensus();
     const herbSp = this.herbivoreSpecies.length;
     const predSp = this.predatorSpecies.length;
     return {
@@ -1248,6 +1432,7 @@ export class EcosystemWorld {
       herbivores,
       predators,
       totalCreatures: herbivores + predators,
+      sleepingCount,
       foodCount: this.food.length,
       speciesCount: herbSp + predSp,
       herbivoreSpecies: herbSp,
@@ -1256,6 +1441,7 @@ export class EcosystemWorld {
       avgHiddenNodes,
       births: this.births,
       deaths: this.deaths,
+      climate: this.getClimateState(),
       history: this.history.slice(),
       lineage: this.getLineageSnapshot(),
     };
@@ -1290,6 +1476,7 @@ export class EcosystemWorld {
       creaturesBuf[base + 14] = c.colorB;
       creaturesBuf[base + 15] = c.morph;
       creaturesBuf[base + 16] = c.speciesId;
+      creaturesBuf[base + 17] = c.sleepAmount;
     }
 
     const foodCount = this.food.length;

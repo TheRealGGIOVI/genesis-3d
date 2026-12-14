@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest";
+import {
+  buildEvolutionJsonReport,
+  formatEvolutionCsv,
+  runHeadlessBenchmark,
+} from "../src/sim/benchmark";
 import { EcosystemWorld } from "../src/sim/ecosystem";
 import { CREATURE_STRIDE, FOOD_STRIDE } from "../src/sim/ecosystemTypes";
 import { generateIsland } from "../src/sim/terrain";
@@ -209,5 +214,101 @@ describe("Pure Ecosystem Neuroevolution Engine", () => {
     expect(deadSnap?.alive).toBe(false);
     expect(deadSnap?.fallbackCreatureId).not.toBeNull();
     expect(deadSnap?.fallbackCreatureId).not.toBe(target.id);
+  });
+
+  it("induces circadian rest at night and wakes creatures cleanly at dawn", () => {
+    const terrain = generateIsland(2048);
+    const world = new EcosystemWorld(terrain, 2048);
+
+    world.setDaylight(0.05);
+    world.stepMany(60, 1 / 30);
+
+    const nightSnap = world.exportSnapshot();
+    expect(nightSnap.stats.sleepingCount).toBeGreaterThan(0);
+
+    let maxSleepVal = 0;
+    let sleepingCreatureId: number | null = null;
+    for (let i = 0; i < nightSnap.creatureCount; i++) {
+      const sleepAmt = nightSnap.creatures[i * CREATURE_STRIDE + 17];
+      if (sleepAmt > maxSleepVal) {
+        maxSleepVal = sleepAmt;
+        sleepingCreatureId = nightSnap.creatures[i * CREATURE_STRIDE];
+      }
+    }
+    expect(maxSleepVal).toBeGreaterThan(0.4);
+    expect(sleepingCreatureId).not.toBeNull();
+    expect(world.inspectCreature(sleepingCreatureId!)?.sleeping).toBe(true);
+
+    world.setDaylight(1.0);
+    world.stepMany(45, 1 / 30);
+    const dayStats = world.getStats();
+    expect(dayStats.sleepingCount).toBe(0);
+  });
+
+  it("applies Ice Age glaciation and Drought stress and restores temperate climate cleanly", () => {
+    const terrain = generateIsland(4096);
+    const world = new EcosystemWorld(terrain, 4096);
+
+    world.triggerCatastrophe("ice_age");
+    world.stepMany(70, 1 / 30);
+    const iceStats = world.getStats();
+    expect(iceStats.climate.active).toBe("ice_age");
+    expect(iceStats.climate.glaciation).toBeGreaterThan(0.5);
+
+    world.clearCatastrophe();
+    world.stepMany(90, 1 / 30);
+    expect(world.getStats().climate.active).toBe("none");
+    expect(world.getStats().climate.glaciation).toBeLessThan(0.15);
+
+    world.triggerCatastrophe("drought");
+    world.stepMany(75, 1 / 30);
+    const droughtStats = world.getStats();
+    expect(droughtStats.climate.active).toBe("drought");
+    expect(droughtStats.climate.drought).toBeGreaterThan(0.5);
+    expect(droughtStats.foodCount).toBeLessThan(world.config.maxFood);
+  });
+
+  it("creates a Meteor Impact bottleneck around ground zero while keeping simulation stable", () => {
+    const terrain = generateIsland(8080);
+    const world = new EcosystemWorld(terrain, 8080);
+    world.stepMany(15, 1 / 30);
+
+    const spot = world.getLandSpawnPoint(0);
+    const deathsBefore = world.getStats().deaths;
+    world.triggerCatastrophe("meteor", spot.x, spot.z);
+
+    const afterImpact = world.getStats();
+    expect(afterImpact.climate.active).toBe("meteor");
+    expect(afterImpact.climate.crater).not.toBeNull();
+    expect(afterImpact.climate.crater?.x).toBeCloseTo(spot.x, 4);
+    expect(afterImpact.deaths).toBeGreaterThanOrEqual(deathsBefore);
+
+    world.stepMany(60, 1 / 30);
+    const recovered = world.getStats();
+    expect(recovered.herbivores).toBeGreaterThanOrEqual(world.config.minHerbivores);
+    expect(recovered.predators).toBeGreaterThanOrEqual(world.config.minPredators);
+  });
+
+  it("exports valid evolution CSV, JSON telemetry reports, and deterministic headless benchmarks", () => {
+    const bench = runHeadlessBenchmark(2048, 90);
+    expect(bench.finalStats.tick).toBe(90);
+    expect(bench.durationMs).toBeGreaterThanOrEqual(0);
+
+    const csv = formatEvolutionCsv(bench.finalStats);
+    const lines = csv.trim().split("\n");
+    expect(lines[0]).toBe(
+      "tick,sim_sec,herbivores,predators,cycad_blooms,species_count,max_generation,avg_hidden_nodes",
+    );
+    expect(lines.length).toBe(1 + bench.finalStats.history.length);
+
+    const jsonStr = buildEvolutionJsonReport(2048, bench.finalStats, {
+      fps: 60,
+      drawCalls: 12,
+      triangles: 149000,
+    });
+    const parsed = JSON.parse(jsonStr);
+    expect(parsed.project).toBe("Genesis 3D");
+    expect(parsed.summary.generations).toBeGreaterThanOrEqual(1);
+    expect(parsed.summary.speciesRichness).toBeGreaterThanOrEqual(2);
   });
 });

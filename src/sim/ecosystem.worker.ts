@@ -1,7 +1,7 @@
-/** Dedicated module Web Worker running deterministic 30Hz NEAT ecosystem physics & inspection. */
+/** Dedicated module Web Worker running deterministic 30Hz NEAT ecosystem, circadian & climate logic. */
 
 import { EcosystemWorld } from "./ecosystem";
-import type { SimSpeed, WorkerInMessage, WorkerOutMessage } from "./ecosystemTypes";
+import type { CatastropheType, SimSpeed, WorkerInMessage, WorkerOutMessage } from "./ecosystemTypes";
 import { generateIsland } from "./terrain";
 
 interface WorkerScope {
@@ -36,10 +36,19 @@ function emitSnapshot(): void {
   );
 }
 
-function initializeWorld(seed: number, prewarmTicks = 60): void {
+function initializeWorld(
+  seed: number,
+  prewarmTicks = 60,
+  daylight = 1.0,
+  initialClimate?: Exclude<CatastropheType, "none">,
+): void {
   selectedCreatureId = null;
   const terrain = generateIsland(seed);
   world = new EcosystemWorld(terrain, seed);
+  world.setDaylight(daylight);
+  if (initialClimate) {
+    world.triggerCatastrophe(initialClimate);
+  }
   if (prewarmTicks > 0) {
     world.stepMany(prewarmTicks, 1 / 30);
   }
@@ -57,13 +66,24 @@ function ensureLoop(): void {
 
 ctx.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
   const msg = ev.data;
-  if (msg.type === "init" || msg.type === "reset") {
-    initializeWorld(msg.seed, msg.prewarmTicks ?? 60);
+  if (msg.type === "init") {
+    initializeWorld(msg.seed, msg.prewarmTicks ?? 60, msg.daylight ?? 1.0, msg.initialClimate);
+    ensureLoop();
+  } else if (msg.type === "reset") {
+    initializeWorld(msg.seed, msg.prewarmTicks ?? 60, msg.daylight ?? 1.0);
     ensureLoop();
   } else if (msg.type === "setPaused") {
     paused = msg.paused;
   } else if (msg.type === "setSpeed") {
     speed = msg.speed;
+  } else if (msg.type === "setDaylight") {
+    world?.setDaylight(msg.daylight);
+  } else if (msg.type === "triggerCatastrophe") {
+    world?.triggerCatastrophe(msg.kind, msg.x, msg.z);
+    emitSnapshot();
+  } else if (msg.type === "clearCatastrophe") {
+    world?.clearCatastrophe();
+    emitSnapshot();
   } else if (msg.type === "selectCreature") {
     selectedCreatureId = msg.creatureId;
     emitSnapshot();

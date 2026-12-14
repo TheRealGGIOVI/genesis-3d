@@ -5,12 +5,16 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Timer } from "three/addons/misc/Timer.js";
 import { generateIsland, type TerrainData } from "../sim/terrain";
 import type {
+  CatastropheType,
+  ClimateCrater,
+  ClimateState,
   EcosystemStats,
   InspectedCreatureSnapshot,
   SimSpeed,
   WorkerInMessage,
   WorkerOutMessage,
 } from "../sim/ecosystemTypes";
+import { CatastropheVfx } from "./catastropheVfx";
 import { EcosystemRenderer } from "./ecosystemRenderer";
 import { buildInstancedFlora, type FloraRenderGroup } from "./floraRenderer";
 import { computeSolarState, createSkyDome } from "./skyShader";
@@ -47,9 +51,13 @@ export class WorldScene {
   private water: { mesh: THREE.Mesh; uniforms: WaterUniforms } | null = null;
   private terrainMesh: THREE.Mesh | null = null;
   private terrainHeightTex: THREE.DataTexture | null = null;
+  private terrainApplyClimate:
+    | ((glaciation: number, drought: number, crater: ClimateCrater | null) => void)
+    | null = null;
   private floraGroup: FloraRenderGroup | null = null;
   private terrainData: TerrainData;
   private readonly ecosystemRenderer: EcosystemRenderer;
+  private readonly catastropheVfx: CatastropheVfx;
   private readonly worker: Worker;
 
   private solarPaused = false;
@@ -57,6 +65,16 @@ export class WorldScene {
   private snapshotCounter = 0;
   private timeOfDay = 0.42; // Crisp late-morning sunlit angle by default
   private solarSpeed = 0.012; // Full day/night cycle ~83s when unpaused
+  private lastSentDaylight = -1;
+  private latestClimate: ClimateState = {
+    active: "none",
+    intensity: 0,
+    remainingSec: 0,
+    glaciation: 0,
+    drought: 0,
+    crater: null,
+    daylight: 1,
+  };
 
   private selectedCreatureId: number | null = null;
   private followSelected = false;
@@ -93,6 +111,8 @@ export class WorldScene {
     container: HTMLElement,
     initialSeed = 2048,
     callbacks?: {
+      initialTimeOfDay?: number;
+      initialClimate?: Exclude<CatastropheType, "none">;
       onTelemetry?: (stats: SceneTelemetry) => void;
       onTimeUpdate?: (tod: number) => void;
       onEcosystemStats?: (stats: EcosystemStats) => void;
@@ -100,6 +120,9 @@ export class WorldScene {
     },
   ) {
     this.container = container;
+    if (callbacks?.initialTimeOfDay !== undefined) {
+      this.timeOfDay = ((callbacks.initialTimeOfDay % 1) + 1) % 1;
+    }
     this.telemetryCallback = callbacks?.onTelemetry;
     this.timeCallback = callbacks?.onTimeUpdate;
     this.ecosystemCallback = callbacks?.onEcosystemStats;
@@ -159,6 +182,12 @@ export class WorldScene {
     this.ecosystemRenderer = new EcosystemRenderer();
     this.scene.add(this.ecosystemRenderer.group);
 
+    this.catastropheVfx = new CatastropheVfx();
+    this.scene.add(this.catastropheVfx.group);
+
+    const initialSolar = computeSolarState(this.timeOfDay);
+    this.lastSentDaylight = initialSolar.daylight;
+
     this.worker = new Worker(new URL("../sim/ecosystem.worker.ts", import.meta.url), {
       type: "module",
     });
@@ -171,6 +200,15 @@ export class WorldScene {
           msg.food,
           msg.foodCount,
         );
+        this.latestClimate = msg.stats.climate;
+        this.terrainApplyClimate?.(
+          this.latestClimate.glaciation,
+          this.latestClimate.drought,
+          this.latestClimate.crater,
+        );
+        if (this.water) {
+          this.water.uniforms.uFrost.value = this.latestClimate.glaciation;
+        }
         this.snapshotCounter++;
         if (this.snapshotCounter === 1 || this.snapshotCounter % 4 === 0) {
           if (this.snapshotCounter === 1) this.emittedInitialStats = false;
@@ -187,7 +225,13 @@ export class WorldScene {
         }
       }
     };
-    this.postWorker({ type: "init", seed: initialSeed, prewarmTicks: 60 });
+    this.postWorker({
+      type: "init",
+      seed: initialSeed,
+      prewarmTicks: 60,
+      daylight: initialSolar.daylight,
+      initialClimate: callbacks?.initialClimate,
+    });
 
     this.renderer.domElement.addEventListener("pointerdown", this.handlePointerDown);
     this.renderer.domElement.addEventListener("pointerup", this.handlePointerUp);
@@ -202,9 +246,10 @@ export class WorldScene {
   }
 
   private mountIslandResources(terrain: TerrainData): void {
-    const { mesh, heightTexture } = buildTerrainResources(terrain);
+    const { mesh, heightTexture, applyClimate } = buildTerrainResources(terrain);
     this.terrainMesh = mesh;
     this.terrainHeightTex = heightTexture;
+    this.terrainApplyClimate = applyClimate;
     this.scene.add(mesh);
 
     const water = createOceanWater(heightTexture, terrain.worldSize);
@@ -349,8 +394,46 @@ export class WorldScene {
     this.terrainData = generateIsland(seed);
     this.mountIslandResources(this.terrainData);
     this.applySolarState(this.timeOfDay);
-    this.postWorker({ type: "reset", seed, prewarmTicks: 60 });
+    this.postWorker({
+      type: "reset",
+      seed,
+      prewarmTicks: 60,
+      daylight: computeSolarState(this.timeOfDay).daylight,
+    });
     return this.terrainData;
+  }
+
+  triggerCatastrophe(kind: Exclude<CatastropheType, "none">): void {
+    if (kind === "meteor") {
+      // Find central dry land target so meteor crater is dramatic and visible
+      let bestX = 0;
+      let bestZ = 0;
+      let bestY = this.terrainData.sampleHeight(0, 0);
+      if (bestY <= this.terrainData.seaLevel + 0.6) {
+        outer: for (let r = 4; r <= 32; r += 4) {
+          for (let a = 0; a < 8; a++) {
+            const ang = (a / 8) * Math.PI * 2;
+            const cx = Math.cos(ang) * r;
+            const cz = Math.sin(ang) * r;
+            const cy = this.terrainData.sampleHeight(cx, cz);
+            if (cy > this.terrainData.seaLevel + 0.6) {
+              bestX = cx;
+              bestZ = cz;
+              bestY = cy;
+              break outer;
+            }
+          }
+        }
+      }
+      this.catastropheVfx.triggerMeteorVisual(new THREE.Vector3(bestX, bestY, bestZ));
+      this.postWorker({ type: "triggerCatastrophe", kind: "meteor", x: bestX, z: bestZ });
+      return;
+    }
+    this.postWorker({ type: "triggerCatastrophe", kind });
+  }
+
+  clearCatastrophe(): void {
+    this.postWorker({ type: "clearCatastrophe" });
   }
 
   setSimPaused(paused: boolean): void {
@@ -387,7 +470,7 @@ export class WorldScene {
 
   private applySolarState(tod: number): void {
     const state = computeSolarState(tod);
-    this.sunLight.position.copy(state.sunDir).multiplyScalar(115);
+    this.sunLight.position.copy(state.lightDir).multiplyScalar(115);
     this.sunLight.color.copy(state.sunColor);
     this.sunLight.intensity = state.sunIntensity;
 
@@ -405,9 +488,17 @@ export class WorldScene {
 
     if (this.water) {
       this.water.uniforms.uSunDir.value.copy(state.sunDir);
+      this.water.uniforms.uLightDir.value.copy(state.lightDir);
       this.water.uniforms.uSunColor.value.copy(state.sunColor);
       this.water.uniforms.uSkyHorizon.value.copy(state.skyHorizon);
       this.water.uniforms.uSkyZenith.value.copy(state.skyZenith);
+    }
+
+    this.ecosystemRenderer.setNightGlow(1 - state.daylight);
+
+    if (Math.abs(state.daylight - this.lastSentDaylight) >= 0.03) {
+      this.lastSentDaylight = state.daylight;
+      this.postWorker({ type: "setDaylight", daylight: state.daylight });
     }
   }
 
@@ -440,6 +531,7 @@ export class WorldScene {
     }
 
     this.ecosystemRenderer.update(this.simPaused ? 0 : dt, elapsed, this.terrainData);
+    this.catastropheVfx.update(this.simPaused ? 0 : dt, this.latestClimate.glaciation);
 
     if (
       this.followSelected &&
@@ -511,6 +603,7 @@ export class WorldScene {
     this.renderer.domElement.removeEventListener("pointermove", this.handlePointerMove);
     this.worker.terminate();
     this.ecosystemRenderer.dispose();
+    this.catastropheVfx.dispose();
     this.resizeObserver.disconnect();
     this.timer.disconnect();
     this.timer.dispose();

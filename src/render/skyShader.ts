@@ -1,15 +1,17 @@
-/** Atmospheric Rayleigh/Mie sky dome shader synced with solar elevation cycle. */
+/** Atmospheric Rayleigh/Mie sky dome shader synced with solar & moonlit night cycle. */
 
 import * as THREE from "three";
 
 export interface SkyPalette {
   sunDir: THREE.Vector3;
+  lightDir: THREE.Vector3;
   sunColor: THREE.Color;
   skyHorizon: THREE.Color;
   skyZenith: THREE.Color;
   fogColor: THREE.Color;
   sunIntensity: number;
   ambientIntensity: number;
+  daylight: number;
 }
 
 export function computeSolarState(timeOfDay: number): SkyPalette {
@@ -20,15 +22,21 @@ export function computeSolarState(timeOfDay: number): SkyPalette {
   const horiz = Math.cos(sunAngle);
 
   const sunDir = new THREE.Vector3(horiz * 0.78, elev, 0.54).normalize();
+  // High key moonlight angle facing the camera hemisphere so landforms & sleeping dinosaurs read clearly at night
+  const moonLightDir = new THREE.Vector3(0.36, 0.78, 0.52).normalize();
 
+  const daylight = THREE.MathUtils.smoothstep(elev, -0.1, 0.28);
   const dayFactor = THREE.MathUtils.smoothstep(elev, -0.08, 0.38);
+  const nightFactor = 1 - THREE.MathUtils.smoothstep(elev, -0.12, 0.04);
   const goldenFactor = Math.exp(-Math.pow((elev - 0.08) / 0.17, 2));
 
-  const nightZenith = new THREE.Color(0x040b16);
+  const lightDir = sunDir.clone().lerp(moonLightDir, nightFactor).normalize();
+
+  const nightZenith = new THREE.Color(0x0c1d33);
   const dayZenith = new THREE.Color(0x1f5f9e);
   const twilightZenith = new THREE.Color(0x283659);
 
-  const nightHorizon = new THREE.Color(0x0b1c2d);
+  const nightHorizon = new THREE.Color(0x214469);
   const dayHorizon = new THREE.Color(0x9bd2e8);
   const goldenHorizon = new THREE.Color(0xf0935b);
 
@@ -43,20 +51,27 @@ export function computeSolarState(timeOfDay: number): SkyPalette {
     .lerp(goldenHorizon, goldenFactor * 0.78);
 
   const sunColor = new THREE.Color(0xffeedd).lerp(new THREE.Color(0xff9e5e), goldenFactor);
-  if (elev < -0.05) sunColor.setHex(0x6b9ac4);
+  const moonTint = new THREE.Color(0xc2e0ff);
+  sunColor.lerp(moonTint, nightFactor);
 
   const fogColor = skyHorizon.clone().lerp(skyZenith, 0.14);
-  const sunIntensity = Math.max(0.22, dayFactor * 2.55 + goldenFactor * 0.7);
-  const ambientIntensity = 0.28 + dayFactor * 0.58;
+  const sunIntensity = THREE.MathUtils.lerp(
+    dayFactor * 2.55 + goldenFactor * 0.7,
+    1.32,
+    nightFactor,
+  );
+  const ambientIntensity = 0.78 + dayFactor * 0.22;
 
   return {
     sunDir,
+    lightDir,
     sunColor,
     skyHorizon,
     skyZenith,
     fogColor,
-    sunIntensity,
+    sunIntensity: Math.max(1.25, sunIntensity),
     ambientIntensity,
+    daylight,
   };
 }
 
@@ -111,20 +126,29 @@ export function createSkyDome(): {
 
         vec3 sky = mix(uSkyZenith, uSkyHorizon, horizonBlend);
 
-        // Subtle solar scatter halo & crisp sun disc above horizon
+        // Solar scatter halo & crisp sun disc above horizon
         float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
         float sunVis = smoothstep(-0.12, 0.06, uSunDir.y);
         sky += uSunColor * pow(sunDot, 10.0) * 0.34 * sunVis;
         sky += uSunColor * smoothstep(0.9983, 0.9994, sunDot) * 1.45 * sunVis;
 
+        // Luminous full Moon visible above the northern horizon + soft lunar corona at night
+        float moonVis = (1.0 - smoothstep(-0.14, 0.08, uSunDir.y)) * smoothstep(-0.02, 0.14, dir.y);
+        if (moonVis > 0.01) {
+          vec3 moonDir = normalize(vec3(-0.34, 0.25, -0.9));
+          float moonDot = max(dot(dir, moonDir), 0.0);
+          sky += vec3(0.48, 0.66, 0.88) * pow(moonDot, 16.0) * 0.45 * moonVis;
+          sky += vec3(0.92, 0.96, 1.0) * smoothstep(0.998, 0.999, moonDot) * 1.45 * moonVis;
+        }
+
         // Crisp procedural starfield emerging during twilight and night
-        float nightMask = smoothstep(0.08, -0.22, uSunDir.y) * smoothstep(0.03, 0.35, dir.y);
+        float nightMask = (1.0 - smoothstep(-0.22, 0.08, uSunDir.y)) * smoothstep(0.03, 0.35, dir.y);
         if (nightMask > 0.01) {
           vec3 grid = floor(dir * 260.0);
           float rnd = hash31(grid);
-          if (rnd > 0.9945) {
-            float twinkle = 0.65 + 0.35 * sin(uTime * 2.2 + rnd * 90.0);
-            sky += vec3(0.82, 0.91, 1.0) * nightMask * twinkle * (rnd - 0.9945) * 190.0;
+          if (rnd > 0.9942) {
+            float twinkle = 0.68 + 0.32 * sin(uTime * 2.2 + rnd * 90.0);
+            sky += vec3(0.84, 0.92, 1.0) * nightMask * twinkle * (rnd - 0.9942) * 210.0;
           }
         }
 

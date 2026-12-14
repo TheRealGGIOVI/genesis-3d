@@ -2,19 +2,27 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Compass,
   Crosshair,
+  Download,
   Eye,
   EyeOff,
+  Flame,
   GitBranch,
+  Moon,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
+  Snowflake,
   Sun,
+  SunMedium,
   X,
 } from "lucide-react";
 import { NeuralBrain3D } from "./components/NeuralBrain3D";
 import { SpeciesCladogram } from "./components/SpeciesCladogram";
 import { WorldScene, type CameraPreset, type SceneTelemetry } from "./render/WorldScene";
+import { buildEvolutionJsonReport, formatEvolutionCsv } from "./sim/benchmark";
 import type {
+  CatastropheType,
   EcosystemStats,
   InspectedCreatureSnapshot,
   PopulationSample,
@@ -27,6 +35,7 @@ const INITIAL_ECOSYSTEM: EcosystemStats = {
   herbivores: 0,
   predators: 0,
   totalCreatures: 0,
+  sleepingCount: 0,
   foodCount: 0,
   speciesCount: 0,
   herbivoreSpecies: 0,
@@ -35,8 +44,38 @@ const INITIAL_ECOSYSTEM: EcosystemStats = {
   avgHiddenNodes: 0,
   births: 0,
   deaths: 0,
+  climate: {
+    active: "none",
+    intensity: 0,
+    remainingSec: 0,
+    glaciation: 0,
+    drought: 0,
+    crater: null,
+    daylight: 1,
+  },
   history: [],
   lineage: [],
+};
+
+const CLIMATE_BANNERS: Record<
+  Exclude<CatastropheType, "none">,
+  { label: string; effect: string; accent: string }
+> = {
+  ice_age: {
+    label: "Ice age glaciation",
+    effect: "Metabolic cost +75% · Frost descending",
+    accent: "border-sky-300/40 text-sky-100",
+  },
+  meteor: {
+    label: "Meteor impact",
+    effect: "Genetic bottleneck · Scorched crater",
+    accent: "border-orange-300/45 text-orange-100",
+  },
+  drought: {
+    label: "Severe drought",
+    effect: "Cycad carrying capacity −65%",
+    accent: "border-amber-300/45 text-amber-100",
+  },
 };
 
 function formatClock(tod: number): { clock: string; phase: string } {
@@ -50,6 +89,18 @@ function formatClock(tod: number): { clock: string; phase: string } {
   if (hh >= 12 && hh < 16) return { clock, phase: "Afternoon" };
   if (hh >= 16 && hh < 20) return { clock, phase: "Dusk" };
   return { clock, phase: "Night" };
+}
+
+function downloadTextFile(filename: string, mimeType: string, content: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
 }
 
 function PopulationSparkline({ history }: { history: PopulationSample[] }) {
@@ -155,14 +206,34 @@ export default function App() {
   const sceneRef = useRef<WorldScene | null>(null);
   const autoInspectTriggeredRef = useRef(false);
 
+  const initialParams = useMemo(() => {
+    const params = new URLSearchParams(window.location.search);
+    const timeParam = params.get("time");
+    const parsedTime = timeParam !== null ? Number(timeParam) : NaN;
+    const hasCustomTime = Number.isFinite(parsedTime);
+    const climateParam = params.get("climate");
+    const validClimate: Exclude<CatastropheType, "none"> | null =
+      climateParam === "ice_age" || climateParam === "meteor" || climateParam === "drought"
+        ? climateParam
+        : null;
+    return {
+      initialTime: hasCustomTime ? ((parsedTime % 1) + 1) % 1 : 0.42,
+      freezeSolar: hasCustomTime,
+      wantsInspectChampion: params.get("inspect") === "champion",
+      initialClimate: validClimate,
+    };
+  }, []);
+
   const [seed, setSeed] = useState(2048);
-  const [timeOfDay, setTimeOfDay] = useState(0.42);
-  const [solarPaused, setSolarPaused] = useState(false);
+  const [timeOfDay, setTimeOfDay] = useState(initialParams.initialTime);
+  const [solarPaused, setSolarPaused] = useState(initialParams.freezeSolar);
   const [simPaused, setSimPaused] = useState(false);
   const [simSpeed, setSimSpeed] = useState<SimSpeed>(1);
   const [preset, setPreset] = useState<CameraPreset>("overview");
   const [showTelemetry, setShowTelemetry] = useState(true);
-  const [observatoryTab, setObservatoryTab] = useState<"census" | "cladogram">("census");
+  const [observatoryTab, setObservatoryTab] = useState<"census" | "cladogram" | "climate">(
+    initialParams.initialClimate ? "climate" : "census",
+  );
   const [ecosystem, setEcosystem] = useState<EcosystemStats>(INITIAL_ECOSYSTEM);
   const [inspected, setInspected] = useState<InspectedCreatureSnapshot | null>(null);
   const [followSelected, setFollowSelected] = useState(false);
@@ -178,15 +249,18 @@ export default function App() {
     const container = mountRef.current;
     if (!container) return;
 
-    const wantsAutoInspect =
-      new URLSearchParams(window.location.search).get("inspect") === "champion";
-
     const world = new WorldScene(container, 2048, {
+      initialTimeOfDay: initialParams.initialTime,
+      initialClimate: initialParams.initialClimate ?? undefined,
       onTelemetry: setTelemetry,
       onTimeUpdate: (tod) => setTimeOfDay(tod),
       onEcosystemStats: (stats) => {
         setEcosystem(stats);
-        if (wantsAutoInspect && !autoInspectTriggeredRef.current && stats.totalCreatures > 0) {
+        if (
+          initialParams.wantsInspectChampion &&
+          !autoInspectTriggeredRef.current &&
+          stats.totalCreatures > 0
+        ) {
           autoInspectTriggeredRef.current = true;
           world.selectTopChampion();
         }
@@ -196,13 +270,16 @@ export default function App() {
         if (!snap) setFollowSelected(false);
       },
     });
+    if (initialParams.freezeSolar) {
+      world.setSolarPaused(true);
+    }
     sceneRef.current = world;
 
     return () => {
       world.dispose();
       sceneRef.current = null;
     };
-  }, []);
+  }, [initialParams]);
 
   const handleToggleSimPlay = () => {
     const next = !simPaused;
@@ -269,7 +346,31 @@ export default function App() {
     sceneRef.current?.selectSpeciesChampion(speciesId);
   };
 
+  const handleTriggerCatastrophe = (kind: Exclude<CatastropheType, "none">) => {
+    sceneRef.current?.triggerCatastrophe(kind);
+  };
+
+  const handleRestoreClimate = () => {
+    sceneRef.current?.clearCatastrophe();
+  };
+
+  const handleExportJson = () => {
+    const json = buildEvolutionJsonReport(seed, ecosystem, {
+      fps: telemetry.fps,
+      drawCalls: telemetry.drawCalls,
+      triangles: telemetry.triangles,
+    });
+    downloadTextFile(`genesis-3d-island-${seed}.json`, "application/json", json);
+  };
+
+  const handleExportCsv = () => {
+    const csv = formatEvolutionCsv(ecosystem);
+    downloadTextFile(`genesis-3d-island-${seed}.csv`, "text/csv;charset=utf-8", csv);
+  };
+
   const solar = formatClock(timeOfDay);
+  const activeClimate = ecosystem.climate.active;
+  const climateMeta = activeClimate !== "none" ? CLIMATE_BANNERS[activeClimate] : null;
 
   const outputs = useMemo(() => {
     if (!inspected) return [];
@@ -296,6 +397,27 @@ export default function App() {
         </p>
       </header>
 
+      {/* Top-center subtle active catastrophe alert badge */}
+      {climateMeta && (
+        <div className="pointer-events-none absolute top-5 inset-x-0 z-10 flex justify-center px-4">
+          <div
+            className={`pointer-events-auto inline-flex items-center gap-2.5 rounded-full border bg-[#081117]/80 px-3.5 py-1.5 text-xs shadow-xl backdrop-blur-md tabular-nums ${climateMeta.accent}`}
+          >
+            <span className="font-semibold">{climateMeta.label}</span>
+            <span className="hidden text-slate-300 sm:inline">{climateMeta.effect}</span>
+            <span className="text-slate-400">{Math.ceil(ecosystem.climate.remainingSec)}s</span>
+            <button
+              type="button"
+              onClick={handleRestoreClimate}
+              aria-label="Restore temperate climate"
+              className="rounded-full p-0.5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Left floating 3D NEAT Neural Brain Inspector (appears on creature click) */}
       {inspected && (
         <aside className="absolute top-20 left-6 z-10 w-72 rounded-2xl border border-white/14 bg-[#081117]/80 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md">
@@ -312,7 +434,9 @@ export default function App() {
                 </div>
                 <span className="text-[11px] text-slate-400">
                   {inspected.role === "herbivore" ? "Herbivore" : "Predator"} · Species{" "}
-                  {inspected.speciesId >= 10000 ? `P-${inspected.speciesId - 10000}` : `H-${inspected.speciesId}`}
+                  {inspected.speciesId >= 10000
+                    ? `P-${inspected.speciesId - 10000}`
+                    : `H-${inspected.speciesId}`}
                 </span>
               </div>
             </div>
@@ -402,15 +526,23 @@ export default function App() {
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Status</span>
-              <span className={`font-medium ${inspected.alive ? "text-teal-300" : "text-rose-300"}`}>
-                {inspected.alive ? "Active" : "Deceased"}
+              <span
+                className={`font-medium ${
+                  !inspected.alive
+                    ? "text-rose-300"
+                    : inspected.sleeping
+                      ? "text-sky-300"
+                      : "text-teal-300"
+                }`}
+              >
+                {!inspected.alive ? "Deceased" : inspected.sleeping ? "Sleeping" : "Active"}
               </span>
             </div>
           </div>
         </aside>
       )}
 
-      {/* Top-right collapsible observatory telemetry, census & cladogram */}
+      {/* Top-right collapsible observatory telemetry, cladogram & climate */}
       <div className="absolute top-5 right-6 z-10 flex flex-col items-end gap-2">
         <button
           type="button"
@@ -426,33 +558,25 @@ export default function App() {
         </button>
 
         {showTelemetry && (
-          <div className="w-[272px] rounded-2xl border border-white/12 bg-[#081117]/76 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md tabular-nums">
+          <div className="w-[276px] rounded-2xl border border-white/12 bg-[#081117]/78 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md tabular-nums">
             <div className="mb-2.5 flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setObservatoryTab("census")}
-                className={`flex-1 rounded-lg py-1 font-medium transition-colors ${
-                  observatoryTab === "census"
-                    ? "bg-teal-300/20 text-teal-200"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                Census
-              </button>
-              <button
-                type="button"
-                onClick={() => setObservatoryTab("cladogram")}
-                className={`flex-1 rounded-lg py-1 font-medium transition-colors ${
-                  observatoryTab === "cladogram"
-                    ? "bg-teal-300/20 text-teal-200"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                Cladogram
-              </button>
+              {(["census", "cladogram", "climate"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setObservatoryTab(tab)}
+                  className={`flex-1 rounded-lg py-1 font-medium capitalize transition-colors ${
+                    observatoryTab === tab
+                      ? "bg-teal-300/20 text-teal-200"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
             </div>
 
-            {observatoryTab === "census" ? (
+            {observatoryTab === "census" && (
               <>
                 <div className="flex items-center justify-between py-1">
                   <span className="inline-flex items-center gap-2 text-slate-300">
@@ -468,6 +592,15 @@ export default function App() {
                   </span>
                   <span className="font-semibold text-white">{ecosystem.predators}</span>
                 </div>
+                {ecosystem.sleepingCount > 0 && (
+                  <div className="flex items-center justify-between border-t border-white/8 py-1">
+                    <span className="inline-flex items-center gap-1.5 text-sky-200/90">
+                      <Moon size={11} className="text-sky-300" />
+                      Resting (night)
+                    </span>
+                    <span className="font-medium text-sky-200">{ecosystem.sleepingCount}</span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between border-t border-white/8 py-1">
                   <span className="text-slate-400">Active species</span>
                   <span className="font-medium text-white">{ecosystem.speciesCount}</span>
@@ -489,13 +622,112 @@ export default function App() {
 
                 <PopulationSparkline history={ecosystem.history} />
               </>
-            ) : (
+            )}
+
+            {observatoryTab === "cladogram" && (
               <SpeciesCladogram
                 lineage={ecosystem.lineage}
                 currentTick={ecosystem.tick}
                 selectedSpeciesId={inspected?.speciesId ?? null}
                 onSelectSpecies={handleSelectSpecies}
               />
+            )}
+
+            {observatoryTab === "climate" && (
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-400">Biome state</span>
+                  <span className="font-medium text-slate-100">
+                    {climateMeta ? climateMeta.label : "Temperate"}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerCatastrophe("ice_age")}
+                    className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left text-[11px] font-medium transition-colors ${
+                      activeClimate === "ice_age"
+                        ? "border-sky-300/60 bg-sky-400/20 text-sky-100"
+                        : "border-white/10 bg-white/5 text-slate-200 hover:border-sky-300/40 hover:bg-sky-400/10"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Snowflake size={13} className="text-sky-300" />
+                      Ice age
+                    </span>
+                    <span className="text-[10px] text-slate-400">+75% metabolism</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerCatastrophe("meteor")}
+                    className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left text-[11px] font-medium transition-colors ${
+                      activeClimate === "meteor"
+                        ? "border-orange-300/60 bg-orange-400/20 text-orange-100"
+                        : "border-white/10 bg-white/5 text-slate-200 hover:border-orange-300/40 hover:bg-orange-400/10"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Flame size={13} className="text-orange-300" />
+                      Meteor strike
+                    </span>
+                    <span className="text-[10px] text-slate-400">Bottleneck</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerCatastrophe("drought")}
+                    className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left text-[11px] font-medium transition-colors ${
+                      activeClimate === "drought"
+                        ? "border-amber-300/60 bg-amber-400/20 text-amber-100"
+                        : "border-white/10 bg-white/5 text-slate-200 hover:border-amber-300/40 hover:bg-amber-400/10"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <SunMedium size={13} className="text-amber-300" />
+                      Severe drought
+                    </span>
+                    <span className="text-[10px] text-slate-400">−65% flora</span>
+                  </button>
+                </div>
+
+                {activeClimate !== "none" && (
+                  <button
+                    type="button"
+                    onClick={handleRestoreClimate}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/5 px-3 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-teal-300/40 hover:text-white"
+                  >
+                    <RotateCcw size={12} />
+                    Restore temperate climate
+                  </button>
+                )}
+
+                <div className="border-t border-white/10 pt-2">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
+                    <span>Evolution telemetry</span>
+                    <span>{ecosystem.history.length} pts</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleExportJson}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-teal-300/45 hover:text-white"
+                    >
+                      <Download size={12} className="text-teal-300" />
+                      JSON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportCsv}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-teal-300/45 hover:text-white"
+                    >
+                      <Download size={12} className="text-teal-300" />
+                      CSV
+                    </button>
+                  </div>
+                </div>
+              </div>
             )}
 
             <div className="mt-2 border-t border-white/10 pt-2 text-[11px] text-slate-400">
@@ -550,10 +782,12 @@ export default function App() {
               className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border transition-colors ${
                 solarPaused
                   ? "border-white/12 bg-white/5 text-slate-400 hover:text-white"
-                  : "border-amber-300/30 bg-amber-300/10 text-amber-200 hover:border-amber-300/55"
+                  : solar.phase === "Night"
+                    ? "border-sky-300/35 bg-sky-400/12 text-sky-200 hover:border-sky-300/60"
+                    : "border-amber-300/30 bg-amber-300/10 text-amber-200 hover:border-amber-300/55"
               }`}
             >
-              <Sun size={13} />
+              {solar.phase === "Night" ? <Moon size={13} /> : <Sun size={13} />}
             </button>
 
             <div className="flex flex-1 flex-col gap-1">

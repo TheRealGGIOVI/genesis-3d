@@ -1,11 +1,12 @@
 /** Shared binary buffer layout and Web Worker protocol types for the Genesis 3D ecosystem. */
 
-export const CREATURE_STRIDE = 17;
+export const CREATURE_STRIDE = 18;
 export const FOOD_STRIDE = 5;
 
 export type CreatureRole = "herbivore" | "predator";
 export type CreatureMorph = 0 | 1 | 2 | 3 | 4 | 5;
 export type SimSpeed = 1 | 2 | 4;
+export type CatastropheType = "none" | "ice_age" | "meteor" | "drought";
 
 export const MORPH_NAMES: Record<CreatureMorph, string> = {
   0: "Sauropod",
@@ -15,6 +16,23 @@ export const MORPH_NAMES: Record<CreatureMorph, string> = {
   4: "Allosaur",
   5: "Spinosaur",
 };
+
+export interface ClimateCrater {
+  x: number;
+  z: number;
+  radius: number;
+  intensity: number;
+}
+
+export interface ClimateState {
+  active: CatastropheType;
+  intensity: number;
+  remainingSec: number;
+  glaciation: number;
+  drought: number;
+  crater: ClimateCrater | null;
+  daylight: number;
+}
 
 export interface PopulationSample {
   tick: number;
@@ -64,6 +82,7 @@ export interface InspectedCreatureSnapshot {
   speciesId: number;
   colorHex: string;
   alive: boolean;
+  sleeping: boolean;
   generation: number;
   age: number;
   energy: number;
@@ -85,6 +104,7 @@ export interface EcosystemStats {
   herbivores: number;
   predators: number;
   totalCreatures: number;
+  sleepingCount: number;
   foodCount: number;
   speciesCount: number;
   herbivoreSpecies: number;
@@ -93,15 +113,25 @@ export interface EcosystemStats {
   avgHiddenNodes: number;
   births: number;
   deaths: number;
+  climate: ClimateState;
   history: PopulationSample[];
   lineage: SpeciesLineageNode[];
 }
 
 export type WorkerInMessage =
-  | { type: "init"; seed: number; prewarmTicks?: number }
-  | { type: "reset"; seed: number; prewarmTicks?: number }
+  | {
+      type: "init";
+      seed: number;
+      prewarmTicks?: number;
+      daylight?: number;
+      initialClimate?: Exclude<CatastropheType, "none">;
+    }
+  | { type: "reset"; seed: number; prewarmTicks?: number; daylight?: number }
   | { type: "setPaused"; paused: boolean }
   | { type: "setSpeed"; speed: SimSpeed }
+  | { type: "setDaylight"; daylight: number }
+  | { type: "triggerCatastrophe"; kind: Exclude<CatastropheType, "none">; x?: number; z?: number }
+  | { type: "clearCatastrophe" }
   | { type: "selectCreature"; creatureId: number | null }
   | { type: "selectSpeciesChampion"; speciesId: number }
   | { type: "selectTopChampion" };
