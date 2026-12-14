@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   cloneGenome,
   compatibilityDistance,
+  compileGenome,
   createMinimalGenome,
   crossover,
+  evaluateCompiled,
   evaluateNetwork,
   InnovationTracker,
   mutateAddConnection,
@@ -110,5 +112,31 @@ describe("Pure NEAT Neuroevolution Engine", () => {
     expect(species.length).toBeGreaterThanOrEqual(2);
     const totalMembers = species.reduce((acc, sp) => acc + sp.members.length, 0);
     expect(totalMembers).toBe(3);
+  });
+
+  it("evaluates compiled zero-allocation networks identically to evaluateNetwork across mutated topologies", () => {
+    const rng = new Mulberry32(9001);
+    const tracker = new InnovationTracker();
+
+    const minimal = createMinimalGenome(10, 3, tracker, rng);
+    const mutated = cloneGenome(minimal, 2);
+    for (let i = 0; i < 6; i++) {
+      mutateAddNode(mutated, tracker, rng);
+      mutateAddConnection(mutated, tracker, rng);
+    }
+
+    const inputs = [0.65, -0.4, 0.22, -1, 1, -0.5, 0.88, -0.32, 0.91, -0.15];
+    const out = new Float32Array(3);
+
+    for (const genome of [minimal, mutated]) {
+      const ref = evaluateNetwork(genome, inputs);
+      const compiled = compileGenome(genome);
+      evaluateCompiled(compiled, inputs, out);
+
+      expect(out.length).toBe(ref.outputs.length);
+      for (let i = 0; i < ref.outputs.length; i++) {
+        expect(out[i]).toBeCloseTo(ref.outputs[i], 6);
+      }
+    }
   });
 });

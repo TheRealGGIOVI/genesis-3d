@@ -92,7 +92,7 @@ export function createOceanWater(
           smoothstep(1.0, 0.95, tUv.y);
 
         float sampledY = uHeightMin + texture2D(uTerrainHeightTex, clamp(tUv, 0.0, 1.0)).r * uHeightSpan;
-        float terrainY = mix(-4.8, sampledY, inside);
+        float terrainY = mix(uHeightMin, sampledY, inside);
 
         float depth = max(0.0, vWorldPos.y - terrainY);
 
@@ -141,7 +141,8 @@ export function createOceanWater(
         float horizonFade = smoothstep(105.0, 225.0, camDist);
         color = mix(color, uSkyHorizon, horizonFade);
 
-        float alpha = mix(0.68, 0.97, clamp(beer + fresnel * 0.55 + foamMask, 0.0, 1.0));
+        float alpha = mix(0.66, 0.98, clamp(beer + fresnel * 0.55 + foamMask, 0.0, 1.0));
+        alpha = mix(1.0, alpha, smoothstep(0.0, 0.25, inside));
         alpha = mix(alpha, 1.0, horizonFade);
 
         gl_FragColor = vec4(color, alpha);

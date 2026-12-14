@@ -403,3 +403,119 @@ export function evaluateNetwork(genome: NeatGenome, inputs: readonly number[]): 
 
   return { outputs, activations };
 }
+
+export interface CompiledNetwork {
+  nodeCount: number;
+  inputIndices: Int32Array;
+  biasIndex: number;
+  evalOrder: Int32Array;
+  outputIndices: Int32Array;
+  incomingOffsets: Int32Array;
+  incomingSources: Int32Array;
+  incomingWeights: Float32Array;
+  activations: Float32Array;
+}
+
+/** Pre-compile a genome into flat typed arrays for zero-allocation hot-loop inference. */
+export function compileGenome(genome: NeatGenome): CompiledNetwork {
+  const sortedNodes = [...genome.nodes].sort((a, b) => a.layer - b.layer || a.id - b.id);
+  const nodeCount = sortedNodes.length;
+  const denseIndexById = new Map<number, number>();
+  for (let i = 0; i < nodeCount; i++) {
+    denseIndexById.set(sortedNodes[i].id, i);
+  }
+
+  const inputList: number[] = [];
+  const evalList: number[] = [];
+  const outputList: number[] = [];
+  let biasIndex = -1;
+
+  for (let i = 0; i < nodeCount; i++) {
+    const t = sortedNodes[i].type;
+    if (t === "input") {
+      inputList.push(i);
+    } else if (t === "bias") {
+      biasIndex = i;
+    } else {
+      evalList.push(i);
+      if (t === "output") {
+        outputList.push(i);
+      }
+    }
+  }
+
+  const incomingByDense: Array<Array<{ src: number; w: number }>> = Array.from(
+    { length: nodeCount },
+    () => [],
+  );
+  let totalEnabled = 0;
+  for (let i = 0; i < genome.connections.length; i++) {
+    const conn = genome.connections[i];
+    if (!conn.enabled) continue;
+    const src = denseIndexById.get(conn.inNode);
+    const dst = denseIndexById.get(conn.outNode);
+    if (src === undefined || dst === undefined) continue;
+    incomingByDense[dst].push({ src, w: conn.weight });
+    totalEnabled++;
+  }
+
+  const incomingOffsets = new Int32Array(evalList.length + 1);
+  const incomingSources = new Int32Array(totalEnabled);
+  const incomingWeights = new Float32Array(totalEnabled);
+
+  let cursor = 0;
+  for (let eIdx = 0; eIdx < evalList.length; eIdx++) {
+    incomingOffsets[eIdx] = cursor;
+    const edges = incomingByDense[evalList[eIdx]];
+    for (let j = 0; j < edges.length; j++) {
+      incomingSources[cursor] = edges[j].src;
+      incomingWeights[cursor] = edges[j].w;
+      cursor++;
+    }
+  }
+  incomingOffsets[evalList.length] = cursor;
+
+  return {
+    nodeCount,
+    inputIndices: Int32Array.from(inputList),
+    biasIndex,
+    evalOrder: Int32Array.from(evalList),
+    outputIndices: Int32Array.from(outputList),
+    incomingOffsets,
+    incomingSources,
+    incomingWeights,
+    activations: new Float32Array(nodeCount),
+  };
+}
+
+/** Evaluate a compiled NEAT network with zero heap allocations. */
+export function evaluateCompiled(
+  net: CompiledNetwork,
+  inputs: readonly number[],
+  outOutputs: Float32Array,
+): void {
+  const acts = net.activations;
+  acts.fill(0);
+
+  for (let i = 0; i < net.inputIndices.length; i++) {
+    acts[net.inputIndices[i]] = inputs[i] ?? 0;
+  }
+  if (net.biasIndex >= 0) {
+    acts[net.biasIndex] = 1.0;
+  }
+
+  const { evalOrder, incomingOffsets, incomingSources, incomingWeights, outputIndices } = net;
+  for (let eIdx = 0; eIdx < evalOrder.length; eIdx++) {
+    const start = incomingOffsets[eIdx];
+    const end = incomingOffsets[eIdx + 1];
+    let sum = 0;
+    for (let j = start; j < end; j++) {
+      sum += acts[incomingSources[j]] * incomingWeights[j];
+    }
+    acts[evalOrder[eIdx]] = Math.tanh(sum);
+  }
+
+  for (let o = 0; o < outputIndices.length; o++) {
+    outOutputs[o] = acts[outputIndices[o]];
+  }
+}

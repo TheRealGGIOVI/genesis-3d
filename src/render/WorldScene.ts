@@ -4,6 +4,8 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Timer } from "three/addons/misc/Timer.js";
 import { generateIsland, type TerrainData } from "../sim/terrain";
+import type { EcosystemStats, SimSpeed, WorkerInMessage, WorkerOutMessage } from "../sim/ecosystemTypes";
+import { EcosystemRenderer } from "./ecosystemRenderer";
 import { buildInstancedFlora, type FloraRenderGroup } from "./floraRenderer";
 import { computeSolarState, createSkyDome } from "./skyShader";
 import { buildTerrainResources } from "./terrainMesh";
@@ -41,8 +43,12 @@ export class WorldScene {
   private terrainHeightTex: THREE.DataTexture | null = null;
   private floraGroup: FloraRenderGroup | null = null;
   private terrainData: TerrainData;
+  private readonly ecosystemRenderer: EcosystemRenderer;
+  private readonly worker: Worker;
 
   private solarPaused = false;
+  private simPaused = false;
+  private snapshotCounter = 0;
   private timeOfDay = 0.42; // Crisp late-morning sunlit angle by default
   private solarSpeed = 0.012; // Full day/night cycle ~83s when unpaused
 
@@ -60,6 +66,7 @@ export class WorldScene {
   private emittedInitialStats = false;
   private telemetryCallback?: (stats: SceneTelemetry) => void;
   private timeCallback?: (tod: number) => void;
+  private ecosystemCallback?: (stats: EcosystemStats) => void;
   private resizeObserver: ResizeObserver;
 
   constructor(
@@ -68,11 +75,13 @@ export class WorldScene {
     callbacks?: {
       onTelemetry?: (stats: SceneTelemetry) => void;
       onTimeUpdate?: (tod: number) => void;
+      onEcosystemStats?: (stats: EcosystemStats) => void;
     },
   ) {
     this.container = container;
     this.telemetryCallback = callbacks?.onTelemetry;
     this.timeCallback = callbacks?.onTimeUpdate;
+    this.ecosystemCallback = callbacks?.onEcosystemStats;
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
@@ -125,6 +134,30 @@ export class WorldScene {
     this.terrainData = generateIsland(initialSeed);
     this.mountIslandResources(this.terrainData);
 
+    this.ecosystemRenderer = new EcosystemRenderer();
+    this.scene.add(this.ecosystemRenderer.group);
+
+    this.worker = new Worker(new URL("../sim/ecosystem.worker.ts", import.meta.url), {
+      type: "module",
+    });
+    this.worker.onmessage = (ev: MessageEvent<WorkerOutMessage>) => {
+      const msg = ev.data;
+      if (msg.type === "snapshot") {
+        this.ecosystemRenderer.applySnapshot(
+          msg.creatures,
+          msg.creatureCount,
+          msg.food,
+          msg.foodCount,
+        );
+        this.snapshotCounter++;
+        if (this.snapshotCounter === 1 || this.snapshotCounter % 4 === 0) {
+          if (this.snapshotCounter === 1) this.emittedInitialStats = false;
+          this.ecosystemCallback?.(msg.stats);
+        }
+      }
+    };
+    this.postWorker({ type: "init", seed: initialSeed, prewarmTicks: 60 });
+
     this.applySolarState(this.timeOfDay);
     this.timer.connect(document);
     this.renderer.setAnimationLoop(this.animate);
@@ -172,12 +205,28 @@ export class WorldScene {
     }
   }
 
+  private postWorker(msg: WorkerInMessage): void {
+    this.worker.postMessage(msg);
+  }
+
   regenerateIsland(seed: number): TerrainData {
     this.unmountIslandResources();
+    this.ecosystemRenderer.reset();
+    this.snapshotCounter = 0;
     this.terrainData = generateIsland(seed);
     this.mountIslandResources(this.terrainData);
     this.applySolarState(this.timeOfDay);
+    this.postWorker({ type: "reset", seed, prewarmTicks: 60 });
     return this.terrainData;
+  }
+
+  setSimPaused(paused: boolean): void {
+    this.simPaused = paused;
+    this.postWorker({ type: "setPaused", paused });
+  }
+
+  setSimSpeed(speed: SimSpeed): void {
+    this.postWorker({ type: "setSpeed", speed });
   }
 
   setSolarPaused(paused: boolean): void {
@@ -255,6 +304,7 @@ export class WorldScene {
       if (rawT >= 1) this.camTransition = null;
     }
 
+    this.ecosystemRenderer.update(this.simPaused ? 0 : dt, elapsed, this.terrainData);
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
 
@@ -295,6 +345,8 @@ export class WorldScene {
 
   dispose(): void {
     this.renderer.setAnimationLoop(null);
+    this.worker.terminate();
+    this.ecosystemRenderer.dispose();
     this.resizeObserver.disconnect();
     this.timer.disconnect();
     this.timer.dispose();
