@@ -1,11 +1,17 @@
 /** Pure deterministic Web Worker-friendly NEAT artificial-life ecosystem engine. */
 
 import {
+  type BrainConnectionSnapshot,
+  type BrainNodeSnapshot,
   CREATURE_STRIDE,
+  type CreatureMorph,
   type CreatureRole,
   type EcosystemStats,
   FOOD_STRIDE,
+  type InspectedCreatureSnapshot,
+  MORPH_NAMES,
   type PopulationSample,
+  type SpeciesLineageNode,
 } from "./ecosystemTypes";
 import {
   cloneGenome,
@@ -14,6 +20,7 @@ import {
   createMinimalGenome,
   crossover,
   evaluateCompiled,
+  evaluateNetwork,
   InnovationTracker,
   mutateAddConnection,
   mutateAddNode,
@@ -29,9 +36,62 @@ import type { TerrainData } from "./terrain";
 const NEAT_INPUTS = 10;
 const NEAT_OUTPUTS = 3;
 const HISTORY_LIMIT = 90;
+const LINEAGE_LIMIT = 24;
+const DECEASED_CACHE_LIMIT = 40;
 
-const HERBIVORE_HUES = [152, 174, 192, 134, 208, 162, 118, 184];
-const PREDATOR_HUES = [12, 34, 352, 24, 44, 4];
+const HERBIVORE_PALETTE: ReadonlyArray<readonly [number, number, number]> = [
+  [138, 0.36, 0.44], // moss olive
+  [162, 0.38, 0.42], // weathered jade
+  [88, 0.34, 0.45], // sage fern
+  [182, 0.36, 0.43], // coastal slate-teal
+  [44, 0.36, 0.48], // sandstone ochre
+  [118, 0.34, 0.4], // forest pine-olive
+];
+
+const PREDATOR_PALETTE: ReadonlyArray<readonly [number, number, number]> = [
+  [14, 0.56, 0.4], // terracotta russet
+  [28, 0.52, 0.42], // burnt sienna
+  [354, 0.5, 0.38], // deep crimson-umber
+  [38, 0.48, 0.4], // bronze ochre
+  [6, 0.54, 0.36], // volcanic rust
+];
+
+const MORPH_BASE_SCALE: Record<CreatureMorph, number> = {
+  0: 1.18, // Sauropod
+  1: 1.04, // Stegosaur
+  2: 1.06, // Ceratopsian
+  3: 0.94, // Velociraptor
+  4: 1.16, // Allosaur
+  5: 1.12, // Spinosaur
+};
+
+const HERBIVORE_INPUT_LABELS = [
+  "Energy",
+  "Speed",
+  "Altitude",
+  "Water fwd",
+  "Water L",
+  "Water R",
+  "Food prox",
+  "Food sin",
+  "Food cos",
+  "Threat",
+];
+
+const PREDATOR_INPUT_LABELS = [
+  "Energy",
+  "Speed",
+  "Altitude",
+  "Water fwd",
+  "Water L",
+  "Water R",
+  "Prey prox",
+  "Prey sin",
+  "Prey cos",
+  "Rival",
+];
+
+const OUTPUT_LABELS = ["Turn", "Throttle", "Repro"];
 
 export interface EcosystemConfig {
   initialHerbivores: number;
@@ -45,14 +105,14 @@ export interface EcosystemConfig {
 }
 
 const DEFAULT_CONFIG: EcosystemConfig = {
-  initialHerbivores: 140,
-  maxHerbivores: 320,
-  minHerbivores: 28,
-  initialPredators: 32,
-  maxPredators: 110,
-  minPredators: 10,
-  initialFood: 260,
-  maxFood: 380,
+  initialHerbivores: 38,
+  maxHerbivores: 82,
+  minHerbivores: 14,
+  initialPredators: 10,
+  maxPredators: 26,
+  minPredators: 4,
+  initialFood: 115,
+  maxFood: 165,
 };
 
 export interface FoodNode {
@@ -67,6 +127,10 @@ export interface FoodNode {
 export interface Creature {
   id: number;
   role: CreatureRole;
+  morph: CreatureMorph;
+  morphScaleX: number;
+  morphScaleY: number;
+  morphScaleZ: number;
   x: number;
   y: number;
   z: number;
@@ -77,8 +141,11 @@ export interface Creature {
   age: number;
   generation: number;
   speciesId: number;
+  originParentSpeciesId: number | null;
+  lastOffspringId: number | null;
   genome: NeatGenome;
   brain: CompiledNetwork;
+  lastInputs: number[];
   offspringCount: number;
   gaitPhase: number;
   reproduceCooldown: number;
@@ -131,6 +198,15 @@ function hslToRgb(hDeg: number, s: number, l: number): [number, number, number] 
   return [hue2rgb(h + 1 / 3), hue2rgb(h), hue2rgb(h - 1 / 3)];
 }
 
+function rgbToHex(r: number, g: number, b: number): string {
+  const toByte = (v: number) => Math.round(clamp(v, 0, 1) * 255).toString(16).padStart(2, "0");
+  return `#${toByte(r)}${toByte(g)}${toByte(b)}`;
+}
+
+function isHerbivoreMorph(m: number): m is 0 | 1 | 2 {
+  return m === 0 || m === 1 || m === 2;
+}
+
 export class EcosystemWorld {
   readonly terrain: TerrainData;
   readonly config: EcosystemConfig;
@@ -144,6 +220,8 @@ export class EcosystemWorld {
   private herbivoreSpecies: Species[] = [];
   private predatorSpecies: Species[] = [];
   private readonly speciesColorMap = new Map<number, [number, number, number]>();
+  private readonly lineageMap = new Map<number, SpeciesLineageNode>();
+  private readonly deceasedCache = new Map<number, InspectedCreatureSnapshot>();
 
   private readonly creatureGrid = new SpatialHashGrid<Creature>(10);
   private readonly foodGrid = new SpatialHashGrid<FoodNode>(10);
@@ -190,7 +268,6 @@ export class EcosystemWorld {
       }
     }
 
-    // Fallback sweep if strict slope filter yielded too few spots
     if (this.landPoints.length < 32) {
       for (let i = 0; i < 1600 && this.landPoints.length < 120; i++) {
         const x = this.rng.range(-half, half);
@@ -224,11 +301,32 @@ export class EcosystemWorld {
     return this.landPoints[idx];
   }
 
+  private pickInitialMorph(role: CreatureRole, index: number): CreatureMorph {
+    if (role === "herbivore") {
+      return (index % 3) as CreatureMorph;
+    }
+    return (3 + (index % 3)) as CreatureMorph;
+  }
+
+  private randomMorphForRole(role: CreatureRole): CreatureMorph {
+    return role === "herbivore"
+      ? (this.rng.int(0, 2) as CreatureMorph)
+      : (this.rng.int(3, 5) as CreatureMorph);
+  }
+
   private seedInitialEcosystem(): void {
     for (let i = 0; i < this.config.initialFood; i++) {
       const spot = this.getLandSpawnPoint();
-      const jx = clamp(spot.x + this.rng.range(-1.6, 1.6), -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
-      const jz = clamp(spot.z + this.rng.range(-1.6, 1.6), -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+      const jx = clamp(
+        spot.x + this.rng.range(-1.6, 1.6),
+        -this.terrain.worldSize * 0.46,
+        this.terrain.worldSize * 0.46,
+      );
+      const jz = clamp(
+        spot.z + this.rng.range(-1.6, 1.6),
+        -this.terrain.worldSize * 0.46,
+        this.terrain.worldSize * 0.46,
+      );
       const jy = this.terrain.sampleHeight(jx, jz);
       if (jy > this.terrain.seaLevel + 0.4) {
         this.spawnFood(jx, jz, this.rng.range(0.55, 1.0));
@@ -239,12 +337,28 @@ export class EcosystemWorld {
 
     for (let i = 0; i < this.config.initialHerbivores; i++) {
       const spot = this.getLandSpawnPoint();
-      this.spawnCreature("herbivore", spot.x, spot.z, this.rng.range(72, 108));
+      this.spawnCreature(
+        "herbivore",
+        spot.x,
+        spot.z,
+        this.rng.range(76, 110),
+        undefined,
+        1,
+        this.pickInitialMorph("herbivore", i),
+      );
     }
 
     for (let i = 0; i < this.config.initialPredators; i++) {
       const spot = this.getLandSpawnPoint();
-      this.spawnCreature("predator", spot.x, spot.z, this.rng.range(85, 125));
+      this.spawnCreature(
+        "predator",
+        spot.x,
+        spot.z,
+        this.rng.range(88, 128),
+        undefined,
+        1,
+        this.pickInitialMorph("predator", i),
+      );
     }
   }
 
@@ -252,12 +366,11 @@ export class EcosystemWorld {
     const existing = this.speciesColorMap.get(speciesId);
     if (existing) return existing;
 
-    const palette = role === "herbivore" ? HERBIVORE_HUES : PREDATOR_HUES;
-    const baseHue = palette[Math.abs(speciesId) % palette.length];
-    const hueJitter = ((speciesId * 37) % 15) - 7;
-    const sat = role === "herbivore" ? 0.78 : 0.84;
-    const light = role === "herbivore" ? 0.48 : 0.5;
-    const rgb = hslToRgb(baseHue + hueJitter, sat, light);
+    const palette = role === "herbivore" ? HERBIVORE_PALETTE : PREDATOR_PALETTE;
+    const [baseH, baseS, baseL] = palette[Math.abs(speciesId) % palette.length];
+    const hueJitter = ((speciesId * 29) % 13) - 6;
+    const lightJitter = (((speciesId * 17) % 9) - 4) * 0.01;
+    const rgb = hslToRgb(baseH + hueJitter, baseS, clamp(baseL + lightJitter, 0.3, 0.56));
     this.speciesColorMap.set(speciesId, rgb);
     return rgb;
   }
@@ -269,7 +382,7 @@ export class EcosystemWorld {
       y: this.terrain.sampleHeight(x, z),
       z,
       growth: clamp(growth, 0.1, 1.0),
-      energyValue: 44,
+      energyValue: 48,
     };
     this.food.push(node);
     return node;
@@ -279,9 +392,10 @@ export class EcosystemWorld {
     role: CreatureRole,
     x: number,
     z: number,
-    energy = role === "herbivore" ? 84 : 100,
+    energy = role === "herbivore" ? 86 : 104,
     genomeOverride?: NeatGenome,
     generation = 1,
+    morphOverride?: CreatureMorph,
   ): Creature {
     const id = this.nextCreatureId++;
     const tracker = role === "herbivore" ? this.herbivoreTracker : this.predatorTracker;
@@ -294,12 +408,18 @@ export class EcosystemWorld {
       this.maxGeneration = generation;
     }
 
+    const morph = morphOverride ?? this.randomMorphForRole(role);
     const maxEnergy = role === "herbivore" ? 150 : 190;
-    const [r, g, b] = this.getOrAssignSpeciesColor(genome.speciesId || (role === "herbivore" ? 1 : 2), role);
+    const spId = genome.speciesId || (role === "herbivore" ? 1 : 10001);
+    const [r, g, b] = this.getOrAssignSpeciesColor(spId, role);
 
     const creature: Creature = {
       id,
       role,
+      morph,
+      morphScaleX: this.rng.range(0.88, 1.14),
+      morphScaleY: this.rng.range(0.88, 1.14),
+      morphScaleZ: this.rng.range(0.88, 1.14),
       x,
       y: this.terrain.sampleHeight(x, z),
       z,
@@ -307,11 +427,14 @@ export class EcosystemWorld {
       speed: role === "herbivore" ? 2.4 : 3.0,
       energy,
       maxEnergy,
-      age: 0,
+      age: generation === 1 ? this.rng.range(4, 14) : 0,
       generation,
-      speciesId: genome.speciesId || (role === "herbivore" ? 1 : 2),
+      speciesId: spId,
+      originParentSpeciesId: null,
+      lastOffspringId: null,
       genome,
       brain: compileGenome(genome),
+      lastInputs: new Array<number>(NEAT_INPUTS).fill(0),
       offspringCount: 0,
       gaitPhase: this.rng.range(0, Math.PI * 2),
       reproduceCooldown: this.rng.range(0.8, 3.0),
@@ -325,11 +448,17 @@ export class EcosystemWorld {
     return creature;
   }
 
-  private mutateChildGenome(genome: NeatGenome, role: CreatureRole): void {
+  private mutateChildGenome(genome: NeatGenome, role: CreatureRole): boolean {
     const tracker = role === "herbivore" ? this.herbivoreTracker : this.predatorTracker;
     mutateWeights(genome, this.rng, 0.85, 0.28);
-    if (this.rng.next() < 0.14) mutateAddConnection(genome, tracker, this.rng);
-    if (this.rng.next() < 0.07) mutateAddNode(genome, tracker, this.rng);
+    let structural = false;
+    if (this.rng.next() < 0.14) {
+      structural = mutateAddConnection(genome, tracker, this.rng) || structural;
+    }
+    if (this.rng.next() < 0.07) {
+      structural = mutateAddNode(genome, tracker, this.rng) || structural;
+    }
+    return structural;
   }
 
   stepMany(ticks: number, dt = 1 / 30): void {
@@ -342,7 +471,6 @@ export class EcosystemWorld {
     this.tickCount++;
     this.simTime += dt;
 
-    // 1. Rebuild spatial hashes for O(1) sensory queries
     this.creatureGrid.clear();
     for (let i = 0; i < this.creatures.length; i++) {
       const c = this.creatures[i];
@@ -354,11 +482,10 @@ export class EcosystemWorld {
       this.foodGrid.insert(this.food[i]);
     }
 
-    // 2. Grow plants slowly up to full maturity
     for (let i = 0; i < this.food.length; i++) {
       const f = this.food[i];
       if (f.growth < 1.0) {
-        f.growth = Math.min(1.0, f.growth + dt * 0.22);
+        f.growth = Math.min(1.0, f.growth + dt * 0.24);
       }
     }
 
@@ -373,7 +500,6 @@ export class EcosystemWorld {
       else currentPredCount++;
     }
 
-    // 3. Sensory evaluation, locomotion, foraging, hunting & reproduction
     for (let i = 0; i < this.creatures.length; i++) {
       const c = this.creatures[i];
       if (c.dead) continue;
@@ -383,22 +509,27 @@ export class EcosystemWorld {
       c.attackCooldown = Math.max(0, c.attackCooldown - dt);
 
       const isHerb = c.role === "herbivore";
-      const maxSpeed = isHerb ? 6.2 : 7.4;
-      const maxTurn = isHerb ? 2.6 : 2.9;
-      const senseRadius = isHerb ? 22.0 : 26.0;
+      const maxSpeed = isHerb ? 6.0 : 7.3;
+      const maxTurn = isHerb ? 2.5 : 2.85;
+      const senseRadius = isHerb ? 24.0 : 28.0;
 
-      // Water / steep cliff avoidance probes (ahead, front-left, front-right)
       const sinH = Math.sin(c.heading);
       const cosH = Math.cos(c.heading);
       const hAhead = this.terrain.sampleHeight(c.x + sinH * 3.6, c.z + cosH * 3.6);
       const waterAhead = hAhead < this.terrain.seaLevel + 0.25 ? 1 : -1;
 
       const leftAngle = c.heading - 0.62;
-      const hLeft = this.terrain.sampleHeight(c.x + Math.sin(leftAngle) * 3.3, c.z + Math.cos(leftAngle) * 3.3);
+      const hLeft = this.terrain.sampleHeight(
+        c.x + Math.sin(leftAngle) * 3.3,
+        c.z + Math.cos(leftAngle) * 3.3,
+      );
       const waterLeft = hLeft < this.terrain.seaLevel + 0.25 ? 1 : -1;
 
       const rightAngle = c.heading + 0.62;
-      const hRight = this.terrain.sampleHeight(c.x + Math.sin(rightAngle) * 3.3, c.z + Math.cos(rightAngle) * 3.3);
+      const hRight = this.terrain.sampleHeight(
+        c.x + Math.sin(rightAngle) * 3.3,
+        c.z + Math.cos(rightAngle) * 3.3,
+      );
       const waterRight = hRight < this.terrain.seaLevel + 0.25 ? 1 : -1;
 
       let targetDist = senseRadius;
@@ -430,7 +561,6 @@ export class EcosystemWorld {
           targetAngleCos = Math.cos(rel);
         }
 
-        // Sense nearest predator threat
         const nearbyCreatures = this.creatureGrid.queryRadius(c.x, c.z, 20.0);
         let closestPredSq = 20.0 * 20.0;
         let nearestPred: Creature | null = null;
@@ -451,7 +581,6 @@ export class EcosystemWorld {
           threatAngleSin = Math.sin(rel) * threatProx;
         }
       } else {
-        // Predator scans for nearest herbivore prey and nearby predator separation
         const nearbyCreatures = this.creatureGrid.queryRadius(c.x, c.z, senseRadius);
         let closestOtherPredSq = 10.0 * 10.0;
         let nearestPeerPred: Creature | null = null;
@@ -480,7 +609,9 @@ export class EcosystemWorld {
         }
         if (nearestPeerPred) {
           const sepProx = 1 - clamp(Math.sqrt(closestOtherPredSq) / 10.0, 0, 1);
-          const rel = normalizeAngle(Math.atan2(nearestPeerPred.x - c.x, nearestPeerPred.z - c.z) - c.heading);
+          const rel = normalizeAngle(
+            Math.atan2(nearestPeerPred.x - c.x, nearestPeerPred.z - c.z) - c.heading,
+          );
           threatAngleSin = Math.sin(rel) * sepProx;
         }
       }
@@ -495,6 +626,10 @@ export class EcosystemWorld {
       this.inputsBuf[7] = targetAngleSin;
       this.inputsBuf[8] = targetAngleCos;
       this.inputsBuf[9] = threatAngleSin;
+
+      for (let k = 0; k < NEAT_INPUTS; k++) {
+        c.lastInputs[k] = this.inputsBuf[k];
+      }
 
       evaluateCompiled(c.brain, this.inputsBuf, this.outputsBuf);
       const turnOut = this.outputsBuf[0];
@@ -512,7 +647,6 @@ export class EcosystemWorld {
       let nextZ = clamp(c.z + Math.cos(c.heading) * c.speed * dt, -halfBound, halfBound);
       let nextY = this.terrain.sampleHeight(nextX, nextZ);
 
-      // Gentle shoreline guardrail so creatures stay visible on land/shallows and learn coastal steering
       if (nextY < this.terrain.seaLevel - 0.35) {
         const eps = 1.2;
         const gx = this.terrain.sampleHeight(nextX + eps, nextZ) - this.terrain.sampleHeight(nextX - eps, nextZ);
@@ -528,10 +662,10 @@ export class EcosystemWorld {
           c.heading = normalizeAngle(c.heading + Math.PI * 0.75);
         }
         nextY = this.terrain.sampleHeight(nextX, nextZ);
-        c.energy -= 6.5 * dt;
+        c.energy -= 6.0 * dt;
       } else if (nextY < this.terrain.seaLevel + 0.15) {
         c.speed *= 0.78;
-        c.energy -= 2.2 * dt;
+        c.energy -= 2.0 * dt;
       }
 
       c.x = nextX;
@@ -539,49 +673,55 @@ export class EcosystemWorld {
       c.z = nextZ;
       c.gaitPhase = (c.gaitPhase + dt * (2.4 + c.speed * 1.15)) % (Math.PI * 2);
 
-      // Foraging or Hunting resolution
-      if (isHerb && nearestFood && closestTargetSq <= 1.65 * 1.65) {
+      if (isHerb && nearestFood && closestTargetSq <= 1.75 * 1.75) {
         eatenFoodIds.add(nearestFood.id);
-        const gained = 26 + 22 * nearestFood.growth;
+        const gained = 30 + 22 * nearestFood.growth;
         c.energy = Math.min(c.maxEnergy, c.energy + gained);
         c.genome.fitness += 12;
-      } else if (!isHerb && nearestPrey && !nearestPrey.dead && closestTargetSq <= 1.75 * 1.75 && c.attackCooldown <= 0) {
+      } else if (
+        !isHerb &&
+        nearestPrey &&
+        !nearestPrey.dead &&
+        closestTargetSq <= 1.85 * 1.85 &&
+        c.attackCooldown <= 0
+      ) {
         nearestPrey.dead = true;
         this.deaths++;
-        this.recordElite(nearestPrey);
-        c.energy = Math.min(c.maxEnergy, c.energy + 60);
+        this.handleCreatureDeath(nearestPrey);
+        c.energy = Math.min(c.maxEnergy, c.energy + 68);
         c.genome.fitness += 26;
-        c.attackCooldown = 0.8;
+        c.attackCooldown = 0.85;
       }
 
-      // Metabolic expenditure + survival fitness
-      const baseMetabolism = isHerb ? 2.25 : 2.95;
-      const moveMetabolism = (isHerb ? 0.045 : 0.055) * c.speed * c.speed;
+      const baseMetabolism = isHerb ? 1.85 : 2.35;
+      const moveMetabolism = (isHerb ? 0.04 : 0.05) * c.speed * c.speed;
       c.energy -= (baseMetabolism + moveMetabolism) * dt;
       c.genome.fitness += dt * 0.65;
 
       if (c.energy <= 0) {
         c.dead = true;
         this.deaths++;
-        this.recordElite(c);
+        this.handleCreatureDeath(c);
         continue;
       }
 
-      // NEAT Sexual / Asexual Reproduction
       const roleLimit = isHerb ? this.config.maxHerbivores : this.config.maxPredators;
       const currentRolePop = isHerb ? currentHerbCount : currentPredCount;
-      const reproThreshold = isHerb ? 94 : 122;
-      const overflowThreshold = isHerb ? 124 : 155;
+      const reproThreshold = isHerb ? 92 : 118;
+      const overflowThreshold = isHerb ? 120 : 150;
       const wantsReproduce = (reproOut > 0.1 && c.energy >= reproThreshold) || c.energy >= overflowThreshold;
 
       if (
         wantsReproduce &&
         c.reproduceCooldown <= 0 &&
-        currentRolePop + (isHerb ? newborns.filter((n) => n.role === "herbivore").length : newborns.filter((n) => n.role === "predator").length) <
+        currentRolePop +
+          (isHerb
+            ? newborns.filter((n) => n.role === "herbivore").length
+            : newborns.filter((n) => n.role === "predator").length) <
           roleLimit
       ) {
         let mate: Creature | null = null;
-        const candidates = this.creatureGrid.queryRadius(c.x, c.z, 10.5);
+        const candidates = this.creatureGrid.queryRadius(c.x, c.z, 14.0);
         for (let j = 0; j < candidates.length; j++) {
           const cand = candidates[j];
           if (cand.id !== c.id && !cand.dead && cand.role === c.role) {
@@ -591,21 +731,24 @@ export class EcosystemWorld {
           }
         }
 
-        const childGenome = mate
-          ? crossover(c.genome, mate.genome, this.rng, 0)
-          : cloneGenome(c.genome, 0);
-        this.mutateChildGenome(childGenome, c.role);
+        const childGenome = mate ? crossover(c.genome, mate.genome, this.rng, 0) : cloneGenome(c.genome, 0);
+        const structural = this.mutateChildGenome(childGenome, c.role);
+
+        let childMorph = c.morph;
+        if (structural && this.rng.next() < 0.07) {
+          childMorph = this.randomMorphForRole(c.role);
+        }
 
         const spawnAngle = this.rng.range(0, Math.PI * 2);
-        const childX = clamp(c.x + Math.sin(spawnAngle) * 1.1, -halfBound, halfBound);
-        const childZ = clamp(c.z + Math.cos(spawnAngle) * 1.1, -halfBound, halfBound);
+        const childX = clamp(c.x + Math.sin(spawnAngle) * 1.2, -halfBound, halfBound);
+        const childZ = clamp(c.z + Math.cos(spawnAngle) * 1.2, -halfBound, halfBound);
         const childY = this.terrain.sampleHeight(childX, childZ);
         const finalX = childY > this.terrain.seaLevel + 0.15 ? childX : c.x;
         const finalZ = childY > this.terrain.seaLevel + 0.15 ? childZ : c.z;
 
         const childEnergy = c.energy * 0.44;
         c.energy *= 0.52;
-        c.reproduceCooldown = isHerb ? 4.2 : 5.2;
+        c.reproduceCooldown = isHerb ? 4.0 : 5.0;
         c.offspringCount++;
         c.genome.fitness += 8;
 
@@ -616,13 +759,18 @@ export class EcosystemWorld {
           childEnergy,
           childGenome,
           c.generation + 1,
+          childMorph,
+          c.speciesId,
+          clamp(c.morphScaleX + this.rng.range(-0.04, 0.04), 0.84, 1.18),
+          clamp(c.morphScaleY + this.rng.range(-0.04, 0.04), 0.84, 1.18),
+          clamp(c.morphScaleZ + this.rng.range(-0.04, 0.04), 0.84, 1.18),
         );
+        c.lastOffspringId = child.id;
         newborns.push(child);
         this.births++;
       }
     }
 
-    // Remove eaten food
     if (eatenFoodIds.size > 0) {
       let writeIdx = 0;
       for (let i = 0; i < this.food.length; i++) {
@@ -633,7 +781,6 @@ export class EcosystemWorld {
       this.food.length = writeIdx;
     }
 
-    // Remove dead creatures
     let writeCreature = 0;
     for (let i = 0; i < this.creatures.length; i++) {
       if (!this.creatures[i].dead) {
@@ -642,22 +789,19 @@ export class EcosystemWorld {
     }
     this.creatures.length = writeCreature;
 
-    // Append newborns
     for (let i = 0; i < newborns.length; i++) {
       this.creatures.push(newborns[i]);
     }
 
-    // Regrow nutrient blooms proportional to habitat carrying capacity
     const foodDeficit = this.config.maxFood - this.food.length;
     if (foodDeficit > 0) {
-      const spawnsThisTick = Math.min(foodDeficit, Math.max(1, Math.ceil(foodDeficit * 0.045)));
+      const spawnsThisTick = Math.min(foodDeficit, Math.max(1, Math.ceil(foodDeficit * 0.05)));
       for (let i = 0; i < spawnsThisTick; i++) {
         const spot = this.getLandSpawnPoint();
         this.spawnFood(spot.x, spot.z, 0.25);
       }
     }
 
-    // Ecological homeostasis safeguard (preserves best evolved topologies instead of wiping brains)
     this.enforcePopulationFloor("herbivore", this.config.minHerbivores);
     this.enforcePopulationFloor("predator", this.config.minPredators);
 
@@ -676,6 +820,11 @@ export class EcosystemWorld {
     energy: number,
     genome: NeatGenome,
     generation: number,
+    morph: CreatureMorph,
+    parentSpeciesId: number | null,
+    morphScaleX: number,
+    morphScaleY: number,
+    morphScaleZ: number,
   ): Creature {
     const id = this.nextCreatureId++;
     genome.id = id;
@@ -684,11 +833,16 @@ export class EcosystemWorld {
       this.maxGeneration = generation;
     }
     const maxEnergy = role === "herbivore" ? 150 : 190;
-    const [r, g, b] = this.getOrAssignSpeciesColor(genome.speciesId || (role === "herbivore" ? 1 : 2), role);
+    const spId = genome.speciesId || (role === "herbivore" ? 1 : 10001);
+    const [r, g, b] = this.getOrAssignSpeciesColor(spId, role);
 
     return {
       id,
       role,
+      morph,
+      morphScaleX,
+      morphScaleY,
+      morphScaleZ,
       x,
       y: this.terrain.sampleHeight(x, z),
       z,
@@ -698,9 +852,12 @@ export class EcosystemWorld {
       maxEnergy,
       age: 0,
       generation,
-      speciesId: genome.speciesId || (role === "herbivore" ? 1 : 2),
+      speciesId: spId,
+      originParentSpeciesId: parentSpeciesId,
+      lastOffspringId: null,
       genome,
       brain: compileGenome(genome),
+      lastInputs: new Array<number>(NEAT_INPUTS).fill(0),
       offspringCount: 0,
       gaitPhase: this.rng.range(0, Math.PI * 2),
       reproduceCooldown: this.rng.range(1.6, 3.8),
@@ -712,12 +869,19 @@ export class EcosystemWorld {
     };
   }
 
-  private recordElite(c: Creature): void {
+  private handleCreatureDeath(c: Creature): void {
     const pool = c.role === "herbivore" ? this.eliteHerbivores : this.elitePredators;
     pool.push(cloneGenome(c.genome));
     if (pool.length > 24) {
       pool.sort((a, b) => b.fitness - a.fitness);
       pool.length = 12;
+    }
+
+    const snap = this.buildInspectedSnapshot(c, false);
+    this.deceasedCache.set(c.id, snap);
+    if (this.deceasedCache.size > DECEASED_CACHE_LIMIT) {
+      const oldestKey = this.deceasedCache.keys().next().value;
+      if (oldestKey !== undefined) this.deceasedCache.delete(oldestKey);
     }
   }
 
@@ -739,8 +903,11 @@ export class EcosystemWorld {
     for (let i = 0; i < needed; i++) {
       const spot = this.getLandSpawnPoint();
       let seedGenome: NeatGenome | undefined;
+      let morph: CreatureMorph = this.randomMorphForRole(role);
       if (livingPool.length > 0) {
-        seedGenome = cloneGenome(livingPool[this.rng.int(0, livingPool.length - 1)].genome);
+        const picked = livingPool[this.rng.int(0, livingPool.length - 1)];
+        seedGenome = cloneGenome(picked.genome);
+        morph = picked.morph;
       } else if (elitePool.length > 0) {
         seedGenome = cloneGenome(elitePool[this.rng.int(0, elitePool.length - 1)]);
       }
@@ -754,6 +921,7 @@ export class EcosystemWorld {
         role === "herbivore" ? 88 : 112,
         seedGenome,
         Math.max(1, this.maxGeneration),
+        morph,
       );
       this.births++;
     }
@@ -762,9 +930,12 @@ export class EcosystemWorld {
   private runSpeciation(): void {
     const herbGenomes: NeatGenome[] = [];
     const predGenomes: NeatGenome[] = [];
+    const creatureByGenomeId = new Map<number, Creature>();
+
     for (let i = 0; i < this.creatures.length; i++) {
       const c = this.creatures[i];
       if (c.dead) continue;
+      creatureByGenomeId.set(c.genome.id, c);
       if (c.role === "herbivore") herbGenomes.push(c.genome);
       else predGenomes.push(c.genome);
     }
@@ -776,8 +947,10 @@ export class EcosystemWorld {
     }
 
     if (predGenomes.length > 0) {
-      // Offset predator species IDs by +10000 so color palettes remain completely disjoint
-      const shiftedPrev = this.predatorSpecies.map((sp) => ({ ...sp, id: sp.id >= 10000 ? sp.id : sp.id + 10000 }));
+      const shiftedPrev = this.predatorSpecies.map((sp) => ({
+        ...sp,
+        id: sp.id >= 10000 ? sp.id : sp.id + 10000,
+      }));
       this.predatorSpecies = speciate(predGenomes, shiftedPrev, this.predatorTracker, 2.2);
       for (const sp of this.predatorSpecies) {
         if (sp.id < 10000) {
@@ -798,6 +971,228 @@ export class EcosystemWorld {
       c.colorG = g;
       c.colorB = b;
     }
+
+    // Update persistent species lineage tree for cladogram visualization
+    const activeIds = new Set<number>();
+    const syncSpeciesGroup = (speciesList: Species[], role: CreatureRole) => {
+      for (const sp of speciesList) {
+        activeIds.add(sp.id);
+        let champ: Creature | null = null;
+        const morphCounts = new Map<CreatureMorph, number>();
+        let parentCand: number | null = null;
+
+        for (const m of sp.members) {
+          const cr = creatureByGenomeId.get(m.id);
+          if (!cr) continue;
+          if (!champ || cr.genome.fitness > champ.genome.fitness) {
+            champ = cr;
+          }
+          morphCounts.set(cr.morph, (morphCounts.get(cr.morph) ?? 0) + 1);
+          if (
+            parentCand === null &&
+            cr.originParentSpeciesId !== null &&
+            cr.originParentSpeciesId !== sp.id &&
+            this.lineageMap.has(cr.originParentSpeciesId)
+          ) {
+            parentCand = cr.originParentSpeciesId;
+          }
+        }
+
+        let repMorph: CreatureMorph = role === "herbivore" ? 0 : 3;
+        let topCount = -1;
+        for (const [morph, count] of morphCounts.entries()) {
+          if (count > topCount) {
+            topCount = count;
+            repMorph = morph;
+          }
+        }
+
+        const [r, g, b] = this.getOrAssignSpeciesColor(sp.id, role);
+        const colorHex = rgbToHex(r, g, b);
+        const existing = this.lineageMap.get(sp.id);
+        if (existing) {
+          existing.memberCount = sp.members.length;
+          existing.peakPopulation = Math.max(existing.peakPopulation, sp.members.length);
+          existing.bestFitness = Math.max(existing.bestFitness, sp.bestFitness);
+          existing.representativeMorph = repMorph;
+          existing.colorHex = colorHex;
+          existing.extinctTick = null;
+          existing.championCreatureId = champ?.id ?? existing.championCreatureId;
+        } else {
+          this.lineageMap.set(sp.id, {
+            id: sp.id,
+            role,
+            parentSpeciesId: parentCand,
+            originTick: this.tickCount,
+            extinctTick: null,
+            memberCount: sp.members.length,
+            peakPopulation: sp.members.length,
+            bestFitness: sp.bestFitness,
+            representativeMorph: repMorph,
+            colorHex,
+            championCreatureId: champ?.id ?? null,
+          });
+        }
+      }
+    };
+
+    syncSpeciesGroup(this.herbivoreSpecies, "herbivore");
+    syncSpeciesGroup(this.predatorSpecies, "predator");
+
+    for (const node of this.lineageMap.values()) {
+      if (!activeIds.has(node.id)) {
+        node.memberCount = 0;
+        node.championCreatureId = null;
+        if (node.extinctTick === null) {
+          node.extinctTick = this.tickCount;
+        }
+      }
+    }
+  }
+
+  private getLineageSnapshot(): SpeciesLineageNode[] {
+    const all = Array.from(this.lineageMap.values());
+    if (all.length <= LINEAGE_LIMIT) {
+      return all.map((n) => ({ ...n })).sort((a, b) => a.originTick - b.originTick || a.id - b.id);
+    }
+
+    // Prioritize all living species + their ancestor chain before adding prominent extinct clades
+    const kept = new Map<number, SpeciesLineageNode>();
+    const addWithAncestors = (node: SpeciesLineageNode) => {
+      let cur: SpeciesLineageNode | undefined = node;
+      while (cur && !kept.has(cur.id)) {
+        kept.set(cur.id, { ...cur });
+        cur = cur.parentSpeciesId !== null ? this.lineageMap.get(cur.parentSpeciesId) : undefined;
+      }
+    };
+
+    for (const node of all) {
+      if (node.extinctTick === null) addWithAncestors(node);
+    }
+
+    const extinct = all
+      .filter((n) => !kept.has(n.id))
+      .sort((a, b) => b.peakPopulation - a.peakPopulation || b.bestFitness - a.bestFitness);
+    for (const node of extinct) {
+      if (kept.size >= LINEAGE_LIMIT) break;
+      addWithAncestors(node);
+    }
+
+    return Array.from(kept.values())
+      .slice(0, LINEAGE_LIMIT)
+      .sort((a, b) => a.originTick - b.originTick || a.id - b.id);
+  }
+
+  private resolveFallbackCreatureId(c: Creature): number | null {
+    if (c.lastOffspringId !== null) {
+      const child = this.creatures.find((x) => x.id === c.lastOffspringId && !x.dead);
+      if (child) return child.id;
+    }
+    const speciesChamp = this.getSpeciesChampionId(c.speciesId);
+    if (speciesChamp !== null && speciesChamp !== c.id) return speciesChamp;
+    const topChamp = this.getTopChampionId(c.id);
+    return topChamp;
+  }
+
+  private buildInspectedSnapshot(c: Creature, alive: boolean): InspectedCreatureSnapshot {
+    const evalRes = evaluateNetwork(c.genome, c.lastInputs);
+    const inputLabels = c.role === "herbivore" ? HERBIVORE_INPUT_LABELS : PREDATOR_INPUT_LABELS;
+
+    const sortedNodes = [...c.genome.nodes].sort((a, b) => a.layer - b.layer || a.id - b.id);
+    let inIdx = 0;
+    let outIdx = 0;
+    const nodes: BrainNodeSnapshot[] = sortedNodes.map((n) => {
+      let label: string | undefined;
+      if (n.type === "input") label = inputLabels[inIdx++];
+      else if (n.type === "bias") label = "Bias";
+      else if (n.type === "output") label = OUTPUT_LABELS[outIdx++];
+      return {
+        id: n.id,
+        type: n.type,
+        layer: n.layer,
+        activation: evalRes.activations.get(n.id) ?? 0,
+        label,
+      };
+    });
+
+    const connections: BrainConnectionSnapshot[] = c.genome.connections.map((conn) => ({
+      innovation: conn.innovation,
+      inNode: conn.inNode,
+      outNode: conn.outNode,
+      weight: conn.weight,
+      enabled: conn.enabled,
+    }));
+
+    return {
+      id: c.id,
+      role: c.role,
+      morph: c.morph,
+      morphName: MORPH_NAMES[c.morph],
+      speciesId: c.speciesId,
+      colorHex: rgbToHex(c.colorR, c.colorG, c.colorB),
+      alive,
+      generation: c.generation,
+      age: c.age,
+      energy: Math.max(0, c.energy),
+      maxEnergy: c.maxEnergy,
+      speed: c.speed,
+      fitness: c.genome.fitness,
+      offspringCount: c.offspringCount,
+      fallbackCreatureId: alive ? null : this.resolveFallbackCreatureId(c),
+      x: c.x,
+      y: c.y,
+      z: c.z,
+      nodes,
+      connections,
+    };
+  }
+
+  inspectCreature(id: number): InspectedCreatureSnapshot | null {
+    for (let i = 0; i < this.creatures.length; i++) {
+      const c = this.creatures[i];
+      if (c.id === id && !c.dead) {
+        return this.buildInspectedSnapshot(c, true);
+      }
+    }
+    const cached = this.deceasedCache.get(id);
+    if (cached) {
+      // Refresh fallback link dynamically if the earlier fallback also died
+      const stillAlive =
+        cached.fallbackCreatureId !== null &&
+        this.creatures.some((c) => c.id === cached.fallbackCreatureId && !c.dead);
+      if (stillAlive) return cached;
+      const speciesChamp = this.getSpeciesChampionId(cached.speciesId);
+      return {
+        ...cached,
+        fallbackCreatureId: speciesChamp ?? this.getTopChampionId(id),
+      };
+    }
+    return null;
+  }
+
+  getSpeciesChampionId(speciesId: number): number | null {
+    let best: Creature | null = null;
+    for (let i = 0; i < this.creatures.length; i++) {
+      const c = this.creatures[i];
+      if (!c.dead && c.speciesId === speciesId) {
+        if (!best || c.genome.fitness > best.genome.fitness) {
+          best = c;
+        }
+      }
+    }
+    return best?.id ?? null;
+  }
+
+  getTopChampionId(excludeId?: number): number | null {
+    let best: Creature | null = null;
+    for (let i = 0; i < this.creatures.length; i++) {
+      const c = this.creatures[i];
+      if (c.dead || c.id === excludeId) continue;
+      if (!best || c.genome.fitness > best.genome.fitness) {
+        best = c;
+      }
+    }
+    return best?.id ?? null;
   }
 
   private computeCensus(): {
@@ -862,6 +1257,7 @@ export class EcosystemWorld {
       births: this.births,
       deaths: this.deaths,
       history: this.history.slice(),
+      lineage: this.getLineageSnapshot(),
     };
   }
 
@@ -872,19 +1268,28 @@ export class EcosystemWorld {
     for (let i = 0; i < creatureCount; i++) {
       const c = this.creatures[i];
       const base = i * CREATURE_STRIDE;
+      const maturity = 0.76 + 0.24 * clamp(c.age / 12.0, 0, 1);
+      const plump = 0.92 + 0.2 * clamp(c.energy / c.maxEnergy, 0, 1);
+      const roleBase = MORPH_BASE_SCALE[c.morph];
+      const common = roleBase * maturity * plump;
+
       creaturesBuf[base] = c.id;
-      creaturesBuf[base + 1] = c.role === "herbivore" ? 0 : 1;
+      creaturesBuf[base + 1] = isHerbivoreMorph(c.morph) ? 0 : 1;
       creaturesBuf[base + 2] = c.x;
       creaturesBuf[base + 3] = c.y;
       creaturesBuf[base + 4] = c.z;
       creaturesBuf[base + 5] = c.heading;
       creaturesBuf[base + 6] = c.speed;
       creaturesBuf[base + 7] = clamp(c.energy / c.maxEnergy, 0, 1);
-      creaturesBuf[base + 8] = clamp(0.95 + 0.4 * (c.energy / c.maxEnergy), 0.92, 1.38);
-      creaturesBuf[base + 9] = c.gaitPhase;
-      creaturesBuf[base + 10] = c.colorR;
-      creaturesBuf[base + 11] = c.colorG;
-      creaturesBuf[base + 12] = c.colorB;
+      creaturesBuf[base + 8] = common * c.morphScaleX;
+      creaturesBuf[base + 9] = common * c.morphScaleY;
+      creaturesBuf[base + 10] = common * c.morphScaleZ;
+      creaturesBuf[base + 11] = c.gaitPhase;
+      creaturesBuf[base + 12] = c.colorR;
+      creaturesBuf[base + 13] = c.colorG;
+      creaturesBuf[base + 14] = c.colorB;
+      creaturesBuf[base + 15] = c.morph;
+      creaturesBuf[base + 16] = c.speciesId;
     }
 
     const foodCount = this.food.length;

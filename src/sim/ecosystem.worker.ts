@@ -1,4 +1,4 @@
-/** Dedicated module Web Worker running deterministic 30Hz NEAT ecosystem physics & inference. */
+/** Dedicated module Web Worker running deterministic 30Hz NEAT ecosystem physics & inspection. */
 
 import { EcosystemWorld } from "./ecosystem";
 import type { SimSpeed, WorkerInMessage, WorkerOutMessage } from "./ecosystemTypes";
@@ -14,11 +14,14 @@ const ctx = self as unknown as WorkerScope;
 let world: EcosystemWorld | null = null;
 let paused = false;
 let speed: SimSpeed = 1;
+let selectedCreatureId: number | null = null;
 let intervalId: ReturnType<typeof setInterval> | null = null;
 
 function emitSnapshot(): void {
   if (!world) return;
   const snap = world.exportSnapshot();
+  const inspected =
+    selectedCreatureId !== null ? world.inspectCreature(selectedCreatureId) : null;
   ctx.postMessage(
     {
       type: "snapshot",
@@ -27,12 +30,14 @@ function emitSnapshot(): void {
       food: snap.food,
       foodCount: snap.foodCount,
       stats: snap.stats,
+      inspected,
     },
     [snap.creatures.buffer, snap.food.buffer],
   );
 }
 
 function initializeWorld(seed: number, prewarmTicks = 60): void {
+  selectedCreatureId = null;
   const terrain = generateIsland(seed);
   world = new EcosystemWorld(terrain, seed);
   if (prewarmTicks > 0) {
@@ -59,5 +64,14 @@ ctx.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
     paused = msg.paused;
   } else if (msg.type === "setSpeed") {
     speed = msg.speed;
+  } else if (msg.type === "selectCreature") {
+    selectedCreatureId = msg.creatureId;
+    emitSnapshot();
+  } else if (msg.type === "selectSpeciesChampion") {
+    selectedCreatureId = world?.getSpeciesChampionId(msg.speciesId) ?? null;
+    emitSnapshot();
+  } else if (msg.type === "selectTopChampion") {
+    selectedCreatureId = world?.getTopChampionId() ?? null;
+    emitSnapshot();
   }
 };

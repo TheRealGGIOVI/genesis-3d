@@ -1,7 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Eye, EyeOff, Pause, Play, RefreshCw, Sun } from "lucide-react";
+import {
+  Compass,
+  Crosshair,
+  Eye,
+  EyeOff,
+  GitBranch,
+  Pause,
+  Play,
+  RefreshCw,
+  Sun,
+  X,
+} from "lucide-react";
+import { NeuralBrain3D } from "./components/NeuralBrain3D";
+import { SpeciesCladogram } from "./components/SpeciesCladogram";
 import { WorldScene, type CameraPreset, type SceneTelemetry } from "./render/WorldScene";
-import type { EcosystemStats, PopulationSample, SimSpeed } from "./sim/ecosystemTypes";
+import type {
+  EcosystemStats,
+  InspectedCreatureSnapshot,
+  PopulationSample,
+  SimSpeed,
+} from "./sim/ecosystemTypes";
 
 const INITIAL_ECOSYSTEM: EcosystemStats = {
   tick: 0,
@@ -18,10 +36,11 @@ const INITIAL_ECOSYSTEM: EcosystemStats = {
   births: 0,
   deaths: 0,
   history: [],
+  lineage: [],
 };
 
 function formatClock(tod: number): { clock: string; phase: string } {
-  const totalMinutes = Math.round(((tod % 1) + 1) % 1 * 24 * 60);
+  const totalMinutes = Math.round((((tod % 1) + 1) % 1) * 24 * 60);
   const hh = Math.floor(totalMinutes / 60) % 24;
   const mm = totalMinutes % 60;
   const clock = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
@@ -41,7 +60,7 @@ function PopulationSparkline({ history }: { history: PopulationSample[] }) {
     if (history.length < 2) {
       return { herbPoints: "", herbArea: "", predPoints: "" };
     }
-    let maxPop = 40;
+    let maxPop = 20;
     for (let i = 0; i < history.length; i++) {
       if (history[i].herbivores > maxPop) maxPop = history[i].herbivores;
       if (history[i].predators > maxPop) maxPop = history[i].predators;
@@ -110,9 +129,31 @@ function PopulationSparkline({ history }: { history: PopulationSample[] }) {
   );
 }
 
+function MotorBar({ label, value }: { label: string; value: number }) {
+  const clamped = Math.max(-1, Math.min(1, value));
+  const pct = Math.abs(clamped) * 50;
+  const left = clamped >= 0 ? 50 : 50 - pct;
+  return (
+    <div className="flex items-center gap-2 text-[11px] tabular-nums">
+      <span className="w-14 shrink-0 text-slate-400">{label}</span>
+      <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
+        <div className="absolute inset-y-0 left-1/2 w-px bg-white/25" />
+        <div
+          className={`absolute inset-y-0 rounded-full transition-all duration-75 ${
+            clamped >= 0 ? "bg-[#4ecdc4]" : "bg-[#fb7185]"
+          }`}
+          style={{ left: `${left}%`, width: `${pct}%` }}
+        />
+      </div>
+      <span className="w-9 text-right text-slate-300">{clamped.toFixed(2)}</span>
+    </div>
+  );
+}
+
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<WorldScene | null>(null);
+  const autoInspectTriggeredRef = useRef(false);
 
   const [seed, setSeed] = useState(2048);
   const [timeOfDay, setTimeOfDay] = useState(0.42);
@@ -121,7 +162,10 @@ export default function App() {
   const [simSpeed, setSimSpeed] = useState<SimSpeed>(1);
   const [preset, setPreset] = useState<CameraPreset>("overview");
   const [showTelemetry, setShowTelemetry] = useState(true);
+  const [observatoryTab, setObservatoryTab] = useState<"census" | "cladogram">("census");
   const [ecosystem, setEcosystem] = useState<EcosystemStats>(INITIAL_ECOSYSTEM);
+  const [inspected, setInspected] = useState<InspectedCreatureSnapshot | null>(null);
+  const [followSelected, setFollowSelected] = useState(false);
   const [telemetry, setTelemetry] = useState<SceneTelemetry>({
     fps: 60,
     drawCalls: 0,
@@ -134,10 +178,23 @@ export default function App() {
     const container = mountRef.current;
     if (!container) return;
 
+    const wantsAutoInspect =
+      new URLSearchParams(window.location.search).get("inspect") === "champion";
+
     const world = new WorldScene(container, 2048, {
       onTelemetry: setTelemetry,
       onTimeUpdate: (tod) => setTimeOfDay(tod),
-      onEcosystemStats: setEcosystem,
+      onEcosystemStats: (stats) => {
+        setEcosystem(stats);
+        if (wantsAutoInspect && !autoInspectTriggeredRef.current && stats.totalCreatures > 0) {
+          autoInspectTriggeredRef.current = true;
+          world.selectTopChampion();
+        }
+      },
+      onInspectedCreature: (snap) => {
+        setInspected(snap);
+        if (!snap) setFollowSelected(false);
+      },
     });
     sceneRef.current = world;
 
@@ -177,6 +234,7 @@ export default function App() {
 
   const handlePreset = (nextPreset: CameraPreset) => {
     setPreset(nextPreset);
+    setFollowSelected(false);
     sceneRef.current?.flyToPreset(nextPreset);
   };
 
@@ -184,10 +242,44 @@ export default function App() {
     const nextSeed = Math.floor(1000 + Math.random() * 8999);
     setSeed(nextSeed);
     setEcosystem(INITIAL_ECOSYSTEM);
+    setInspected(null);
+    setFollowSelected(false);
     sceneRef.current?.regenerateIsland(nextSeed);
   };
 
+  const handleCloseInspector = () => {
+    setFollowSelected(false);
+    setInspected(null);
+    sceneRef.current?.selectCreature(null);
+  };
+
+  const handleToggleFollow = () => {
+    const next = !followSelected;
+    setFollowSelected(next);
+    sceneRef.current?.setFollowSelected(next);
+  };
+
+  const handleSelectLineageNext = () => {
+    if (inspected?.fallbackCreatureId != null) {
+      sceneRef.current?.selectCreature(inspected.fallbackCreatureId);
+    }
+  };
+
+  const handleSelectSpecies = (speciesId: number) => {
+    sceneRef.current?.selectSpeciesChampion(speciesId);
+  };
+
   const solar = formatClock(timeOfDay);
+
+  const outputs = useMemo(() => {
+    if (!inspected) return [];
+    return inspected.nodes.filter((n) => n.type === "output");
+  }, [inspected]);
+
+  const enabledConnections = useMemo(() => {
+    if (!inspected) return 0;
+    return inspected.connections.reduce((acc, c) => acc + (c.enabled ? 1 : 0), 0);
+  }, [inspected]);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden select-none">
@@ -200,11 +292,125 @@ export default function App() {
           Genesis 3D
         </h1>
         <p className="text-xs font-medium text-slate-200/90 tabular-nums">
-          Island #{seed} · Gen {ecosystem.maxGeneration} · {ecosystem.totalCreatures} neural agents
+          Island #{seed} · Gen {ecosystem.maxGeneration} · {ecosystem.totalCreatures} neural dinosaurs · Click any creature to inspect brain
         </p>
       </header>
 
-      {/* Top-right collapsible observatory telemetry & ecosystem census */}
+      {/* Left floating 3D NEAT Neural Brain Inspector (appears on creature click) */}
+      {inspected && (
+        <aside className="absolute top-20 left-6 z-10 w-72 rounded-2xl border border-white/14 bg-[#081117]/80 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md">
+          <div className="mb-2.5 flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-full ring-2 ring-white/20"
+                style={{ backgroundColor: inspected.colorHex }}
+              />
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-white">{inspected.morphName}</span>
+                  <span className="text-[11px] text-slate-400 tabular-nums">#{inspected.id}</span>
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  {inspected.role === "herbivore" ? "Herbivore" : "Predator"} · Species{" "}
+                  {inspected.speciesId >= 10000 ? `P-${inspected.speciesId - 10000}` : `H-${inspected.speciesId}`}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCloseInspector}
+              aria-label="Close neural inspector"
+              className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="mb-2.5 flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!inspected.alive}
+              onClick={handleToggleFollow}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                followSelected
+                  ? "border-teal-300/60 bg-teal-400/20 text-teal-100"
+                  : "border-white/12 bg-white/5 text-slate-200 hover:border-teal-300/40 hover:text-white"
+              } disabled:cursor-not-allowed disabled:opacity-45`}
+            >
+              <Crosshair size={12} />
+              {followSelected ? "Following" : "Follow camera"}
+            </button>
+
+            {!inspected.alive && inspected.fallbackCreatureId !== null && (
+              <button
+                type="button"
+                onClick={handleSelectLineageNext}
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-300/40 bg-amber-400/15 px-2.5 py-1.5 text-[11px] font-medium text-amber-100 transition-colors hover:bg-amber-400/25"
+              >
+                <GitBranch size={12} />
+                Next in lineage
+              </button>
+            )}
+
+            {!inspected.alive && inspected.fallbackCreatureId === null && (
+              <span className="rounded-lg border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10.5px] text-rose-200">
+                Deceased
+              </span>
+            )}
+          </div>
+
+          <NeuralBrain3D creature={inspected} />
+
+          <div className="mt-1.5 mb-2.5 flex items-center justify-between text-[10.5px] text-slate-400">
+            <span>Drag brain to orbit</span>
+            <span className="tabular-nums">
+              {inspected.nodes.length} nodes · {enabledConnections} synapses
+            </span>
+          </div>
+
+          {/* Real-time motor outputs */}
+          <div className="mb-2.5 flex flex-col gap-1.5 border-t border-white/10 pt-2">
+            {outputs.map((o) => (
+              <MotorBar key={o.id} label={o.label ?? "Out"} value={o.activation} />
+            ))}
+          </div>
+
+          {/* Vitals */}
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-white/10 pt-2 text-[11px] tabular-nums">
+            <div className="flex justify-between">
+              <span className="text-slate-400">Generation</span>
+              <span className="font-medium text-teal-200">Gen {inspected.generation}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Offspring</span>
+              <span className="font-medium text-white">{inspected.offspringCount}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Energy</span>
+              <span className="font-medium text-white">
+                {Math.round(inspected.energy)}/{inspected.maxEnergy}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Fitness</span>
+              <span className="font-medium text-white">{inspected.fitness.toFixed(1)}</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Age</span>
+              <span className="font-medium text-white">{inspected.age.toFixed(1)}s</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Status</span>
+              <span className={`font-medium ${inspected.alive ? "text-teal-300" : "text-rose-300"}`}>
+                {inspected.alive ? "Active" : "Deceased"}
+              </span>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Top-right collapsible observatory telemetry, census & cladogram */}
       <div className="absolute top-5 right-6 z-10 flex flex-col items-end gap-2">
         <button
           type="button"
@@ -220,39 +426,77 @@ export default function App() {
         </button>
 
         {showTelemetry && (
-          <div className="w-64 rounded-2xl border border-white/12 bg-[#081117]/76 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md tabular-nums">
-            <div className="flex items-center justify-between py-1">
-              <span className="inline-flex items-center gap-2 text-slate-300">
-                <span className="h-2 w-2 rounded-full bg-[#4ecdc4]" />
-                Herbivores
-              </span>
-              <span className="font-semibold text-white">{ecosystem.herbivores}</span>
-            </div>
-            <div className="flex items-center justify-between border-t border-white/8 py-1">
-              <span className="inline-flex items-center gap-2 text-slate-300">
-                <span className="h-2 w-2 rounded-full bg-[#fb7185]" />
-                Predators
-              </span>
-              <span className="font-semibold text-white">{ecosystem.predators}</span>
-            </div>
-            <div className="flex items-center justify-between border-t border-white/8 py-1">
-              <span className="text-slate-400">Active species</span>
-              <span className="font-medium text-white">{ecosystem.speciesCount}</span>
-            </div>
-            <div className="flex items-center justify-between border-t border-white/8 py-1">
-              <span className="text-slate-400">Max generation</span>
-              <span className="font-medium text-teal-200">Gen {ecosystem.maxGeneration}</span>
-            </div>
-            <div className="flex items-center justify-between border-t border-white/8 py-1">
-              <span className="text-slate-400">Avg hidden nodes</span>
-              <span className="font-medium text-white">{ecosystem.avgHiddenNodes.toFixed(2)}</span>
-            </div>
-            <div className="flex items-center justify-between border-t border-white/8 py-1">
-              <span className="text-slate-400">Nutrient blooms</span>
-              <span className="font-medium text-white">{ecosystem.foodCount}</span>
+          <div className="w-[272px] rounded-2xl border border-white/12 bg-[#081117]/76 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md tabular-nums">
+            <div className="mb-2.5 flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setObservatoryTab("census")}
+                className={`flex-1 rounded-lg py-1 font-medium transition-colors ${
+                  observatoryTab === "census"
+                    ? "bg-teal-300/20 text-teal-200"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Census
+              </button>
+              <button
+                type="button"
+                onClick={() => setObservatoryTab("cladogram")}
+                className={`flex-1 rounded-lg py-1 font-medium transition-colors ${
+                  observatoryTab === "cladogram"
+                    ? "bg-teal-300/20 text-teal-200"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Cladogram
+              </button>
             </div>
 
-            <PopulationSparkline history={ecosystem.history} />
+            {observatoryTab === "census" ? (
+              <>
+                <div className="flex items-center justify-between py-1">
+                  <span className="inline-flex items-center gap-2 text-slate-300">
+                    <span className="h-2 w-2 rounded-full bg-[#4ecdc4]" />
+                    Herbivores
+                  </span>
+                  <span className="font-semibold text-white">{ecosystem.herbivores}</span>
+                </div>
+                <div className="flex items-center justify-between border-t border-white/8 py-1">
+                  <span className="inline-flex items-center gap-2 text-slate-300">
+                    <span className="h-2 w-2 rounded-full bg-[#fb7185]" />
+                    Predators
+                  </span>
+                  <span className="font-semibold text-white">{ecosystem.predators}</span>
+                </div>
+                <div className="flex items-center justify-between border-t border-white/8 py-1">
+                  <span className="text-slate-400">Active species</span>
+                  <span className="font-medium text-white">{ecosystem.speciesCount}</span>
+                </div>
+                <div className="flex items-center justify-between border-t border-white/8 py-1">
+                  <span className="text-slate-400">Max generation</span>
+                  <span className="font-medium text-teal-200">Gen {ecosystem.maxGeneration}</span>
+                </div>
+                <div className="flex items-center justify-between border-t border-white/8 py-1">
+                  <span className="text-slate-400">Avg hidden nodes</span>
+                  <span className="font-medium text-white">
+                    {ecosystem.avgHiddenNodes.toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between border-t border-white/8 py-1">
+                  <span className="text-slate-400">Cycad blooms</span>
+                  <span className="font-medium text-white">{ecosystem.foodCount}</span>
+                </div>
+
+                <PopulationSparkline history={ecosystem.history} />
+              </>
+            ) : (
+              <SpeciesCladogram
+                lineage={ecosystem.lineage}
+                currentTick={ecosystem.tick}
+                selectedSpeciesId={inspected?.speciesId ?? null}
+                onSelectSpecies={handleSelectSpecies}
+              />
+            )}
 
             <div className="mt-2 border-t border-white/10 pt-2 text-[11px] text-slate-400">
               {telemetry.fps} fps · {telemetry.drawCalls} calls ·{" "}
@@ -265,7 +509,6 @@ export default function App() {
       {/* Bottom-center oceanic observatory control dock */}
       <div className="pointer-events-none absolute inset-x-0 bottom-5 z-10 flex justify-center px-4">
         <div className="pointer-events-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/14 bg-[#081117]/78 px-4 py-2.5 shadow-2xl backdrop-blur-md lg:flex-nowrap">
-          {/* Evolution worker transport & speed */}
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -298,7 +541,6 @@ export default function App() {
 
           <div className="hidden h-7 w-px bg-white/12 lg:block" aria-hidden />
 
-          {/* Solar cycle transport & scrubber */}
           <div className="flex min-w-[165px] flex-1 items-center gap-2.5">
             <button
               type="button"
@@ -334,7 +576,6 @@ export default function App() {
 
           <div className="hidden h-7 w-px bg-white/12 lg:block" aria-hidden />
 
-          {/* Camera viewpoints */}
           <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 p-1 text-xs">
             <Compass size={13} className="mx-1 text-slate-400" aria-hidden />
             {(
@@ -362,7 +603,6 @@ export default function App() {
             })}
           </div>
 
-          {/* Seed generator */}
           <button
             type="button"
             onClick={handleNewIsland}

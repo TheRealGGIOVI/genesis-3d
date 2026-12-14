@@ -4,7 +4,13 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Timer } from "three/addons/misc/Timer.js";
 import { generateIsland, type TerrainData } from "../sim/terrain";
-import type { EcosystemStats, SimSpeed, WorkerInMessage, WorkerOutMessage } from "../sim/ecosystemTypes";
+import type {
+  EcosystemStats,
+  InspectedCreatureSnapshot,
+  SimSpeed,
+  WorkerInMessage,
+  WorkerOutMessage,
+} from "../sim/ecosystemTypes";
 import { EcosystemRenderer } from "./ecosystemRenderer";
 import { buildInstancedFlora, type FloraRenderGroup } from "./floraRenderer";
 import { computeSolarState, createSkyDome } from "./skyShader";
@@ -52,6 +58,19 @@ export class WorldScene {
   private timeOfDay = 0.42; // Crisp late-morning sunlit angle by default
   private solarSpeed = 0.012; // Full day/night cycle ~83s when unpaused
 
+  private selectedCreatureId: number | null = null;
+  private followSelected = false;
+  private hasPrevFollowPos = false;
+  private readonly prevFollowPos = new THREE.Vector3();
+  private readonly tmpFollowPos = new THREE.Vector3();
+
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pointerNdc = new THREE.Vector2();
+  private pointerDownX = 0;
+  private pointerDownY = 0;
+  private pointerDownButton = -1;
+  private lastHoverCheckMs = 0;
+
   private camTransition: {
     startPos: THREE.Vector3;
     endPos: THREE.Vector3;
@@ -67,6 +86,7 @@ export class WorldScene {
   private telemetryCallback?: (stats: SceneTelemetry) => void;
   private timeCallback?: (tod: number) => void;
   private ecosystemCallback?: (stats: EcosystemStats) => void;
+  private inspectedCallback?: (snapshot: InspectedCreatureSnapshot | null) => void;
   private resizeObserver: ResizeObserver;
 
   constructor(
@@ -76,12 +96,14 @@ export class WorldScene {
       onTelemetry?: (stats: SceneTelemetry) => void;
       onTimeUpdate?: (tod: number) => void;
       onEcosystemStats?: (stats: EcosystemStats) => void;
+      onInspectedCreature?: (snapshot: InspectedCreatureSnapshot | null) => void;
     },
   ) {
     this.container = container;
     this.telemetryCallback = callbacks?.onTelemetry;
     this.timeCallback = callbacks?.onTimeUpdate;
     this.ecosystemCallback = callbacks?.onEcosystemStats;
+    this.inspectedCallback = callbacks?.onInspectedCreature;
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
@@ -154,9 +176,22 @@ export class WorldScene {
           if (this.snapshotCounter === 1) this.emittedInitialStats = false;
           this.ecosystemCallback?.(msg.stats);
         }
+        if (msg.inspected) {
+          this.selectedCreatureId = msg.inspected.id;
+          this.ecosystemRenderer.setSelectedCreatureId(
+            msg.inspected.alive ? msg.inspected.id : null,
+          );
+          if (this.snapshotCounter === 1 || this.snapshotCounter % 2 === 0 || !msg.inspected.alive) {
+            this.inspectedCallback?.(msg.inspected);
+          }
+        }
       }
     };
     this.postWorker({ type: "init", seed: initialSeed, prewarmTicks: 60 });
+
+    this.renderer.domElement.addEventListener("pointerdown", this.handlePointerDown);
+    this.renderer.domElement.addEventListener("pointerup", this.handlePointerUp);
+    this.renderer.domElement.addEventListener("pointermove", this.handlePointerMove);
 
     this.applySolarState(this.timeOfDay);
     this.timer.connect(document);
@@ -205,13 +240,111 @@ export class WorldScene {
     }
   }
 
+  private readonly handlePointerDown = (event: PointerEvent): void => {
+    this.pointerDownX = event.clientX;
+    this.pointerDownY = event.clientY;
+    this.pointerDownButton = event.button;
+  };
+
+  private readonly handlePointerUp = (event: PointerEvent): void => {
+    if (this.pointerDownButton !== 0 || event.button !== 0) return;
+    if (Math.hypot(event.clientX - this.pointerDownX, event.clientY - this.pointerDownY) >= 6) {
+      return;
+    }
+    this.setPointerNdc(event);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    const hitId = this.ecosystemRenderer.pickCreature(this.raycaster);
+    if (hitId !== null) {
+      this.selectCreature(hitId);
+    } else if (this.selectedCreatureId !== null) {
+      this.selectCreature(null);
+    }
+  };
+
+  private readonly handlePointerMove = (event: PointerEvent): void => {
+    if (event.buttons !== 0) return;
+    const now = performance.now();
+    if (now - this.lastHoverCheckMs < 75) return;
+    this.lastHoverCheckMs = now;
+
+    this.setPointerNdc(event);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    const hitId = this.ecosystemRenderer.pickCreature(this.raycaster);
+    this.renderer.domElement.style.cursor = hitId !== null ? "pointer" : "";
+  };
+
+  private setPointerNdc(event: PointerEvent): void {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerNdc.set(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1,
+    );
+  }
+
   private postWorker(msg: WorkerInMessage): void {
     this.worker.postMessage(msg);
+  }
+
+  selectCreature(id: number | null): void {
+    this.selectedCreatureId = id;
+    this.hasPrevFollowPos = false;
+    this.ecosystemRenderer.setSelectedCreatureId(id);
+    if (id === null) {
+      this.followSelected = false;
+      this.inspectedCallback?.(null);
+    }
+    this.postWorker({ type: "selectCreature", creatureId: id });
+  }
+
+  selectSpeciesChampion(speciesId: number): void {
+    this.hasPrevFollowPos = false;
+    this.postWorker({ type: "selectSpeciesChampion", speciesId });
+  }
+
+  selectTopChampion(): void {
+    this.hasPrevFollowPos = false;
+    this.postWorker({ type: "selectTopChampion" });
+  }
+
+  setFollowSelected(follow: boolean): void {
+    this.followSelected = follow;
+    this.hasPrevFollowPos = false;
+    if (
+      follow &&
+      this.selectedCreatureId !== null &&
+      this.ecosystemRenderer.getCreatureWorldPosition(this.selectedCreatureId, this.tmpFollowPos)
+    ) {
+      const dist = this.camera.position.distanceTo(this.tmpFollowPos);
+      if (dist > 28) {
+        const dir = this.camera.position.clone().sub(this.tmpFollowPos).normalize();
+        const targetCam = this.tmpFollowPos
+          .clone()
+          .addScaledVector(dir, 18)
+          .add(new THREE.Vector3(0, 5.5, 0));
+        targetCam.y = Math.max(targetCam.y, this.tmpFollowPos.y + 4.5);
+        this.camTransition = {
+          startPos: this.camera.position.clone(),
+          endPos: targetCam,
+          startTarget: this.controls.target.clone(),
+          endTarget: new THREE.Vector3(
+            this.tmpFollowPos.x,
+            this.tmpFollowPos.y + 0.9,
+            this.tmpFollowPos.z,
+          ),
+          elapsed: 0,
+          duration: 0.65,
+        };
+      }
+    }
   }
 
   regenerateIsland(seed: number): TerrainData {
     this.unmountIslandResources();
     this.ecosystemRenderer.reset();
+    this.selectedCreatureId = null;
+    this.followSelected = false;
+    this.hasPrevFollowPos = false;
+    this.inspectedCallback?.(null);
     this.snapshotCounter = 0;
     this.terrainData = generateIsland(seed);
     this.mountIslandResources(this.terrainData);
@@ -239,6 +372,8 @@ export class WorldScene {
   }
 
   flyToPreset(preset: CameraPreset): void {
+    this.followSelected = false;
+    this.hasPrevFollowPos = false;
     const targetCfg = CAMERA_PRESETS[preset];
     this.camTransition = {
       startPos: this.camera.position.clone(),
@@ -305,6 +440,32 @@ export class WorldScene {
     }
 
     this.ecosystemRenderer.update(this.simPaused ? 0 : dt, elapsed, this.terrainData);
+
+    if (
+      this.followSelected &&
+      this.selectedCreatureId !== null &&
+      !this.camTransition &&
+      this.ecosystemRenderer.getCreatureWorldPosition(this.selectedCreatureId, this.tmpFollowPos)
+    ) {
+      if (this.hasPrevFollowPos) {
+        const dx = this.tmpFollowPos.x - this.prevFollowPos.x;
+        const dy = this.tmpFollowPos.y - this.prevFollowPos.y;
+        const dz = this.tmpFollowPos.z - this.prevFollowPos.z;
+        this.camera.position.x += dx;
+        this.camera.position.y += dy;
+        this.camera.position.z += dz;
+        this.controls.target.x += dx;
+        this.controls.target.y += dy;
+        this.controls.target.z += dz;
+      }
+      this.controls.target.lerp(
+        this.tmpFollowPos.set(this.tmpFollowPos.x, this.tmpFollowPos.y + 0.9, this.tmpFollowPos.z),
+        Math.min(1, dt * 8),
+      );
+      this.ecosystemRenderer.getCreatureWorldPosition(this.selectedCreatureId, this.prevFollowPos);
+      this.hasPrevFollowPos = true;
+    }
+
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
 
@@ -345,6 +506,9 @@ export class WorldScene {
 
   dispose(): void {
     this.renderer.setAnimationLoop(null);
+    this.renderer.domElement.removeEventListener("pointerdown", this.handlePointerDown);
+    this.renderer.domElement.removeEventListener("pointerup", this.handlePointerUp);
+    this.renderer.domElement.removeEventListener("pointermove", this.handlePointerMove);
     this.worker.terminate();
     this.ecosystemRenderer.dispose();
     this.resizeObserver.disconnect();
