@@ -1,8 +1,8 @@
-/** Instanced low-poly conifers and coastal boulders rendered in just 2 draw calls. */
+/** Instanced low-poly conifers and coastal boulders rendered in just 2 draw calls with regrounding. */
 
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import type { FloraSpawn } from "../sim/terrain";
+import type { FloraSpawn, TerrainData } from "../sim/terrain";
 
 function createConiferGeometry(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
@@ -54,6 +54,7 @@ function paintGeometry(geom: THREE.BufferGeometry, baseColor: THREE.Color): void
 export interface FloraRenderGroup {
   group: THREE.Group;
   totalInstances: number;
+  reground: (terrain: TerrainData) => void;
   dispose: () => void;
 }
 
@@ -67,6 +68,9 @@ export function buildInstancedFlora(spawns: readonly FloraSpawn[]): FloraRenderG
   const dummy = new THREE.Object3D();
   const tintColor = new THREE.Color();
 
+  let coniferInst: THREE.InstancedMesh | null = null;
+  let boulderInst: THREE.InstancedMesh | null = null;
+
   if (conifers.length > 0) {
     const coniferGeo = createConiferGeometry();
     const coniferMat = new THREE.MeshStandardMaterial({
@@ -75,9 +79,9 @@ export function buildInstancedFlora(spawns: readonly FloraSpawn[]): FloraRenderG
       metalness: 0.02,
       flatShading: true,
     });
-    const inst = new THREE.InstancedMesh(coniferGeo, coniferMat, conifers.length);
-    inst.castShadow = true;
-    inst.receiveShadow = true;
+    coniferInst = new THREE.InstancedMesh(coniferGeo, coniferMat, conifers.length);
+    coniferInst.castShadow = true;
+    coniferInst.receiveShadow = true;
 
     for (let i = 0; i < conifers.length; i++) {
       const s = conifers[i];
@@ -85,14 +89,14 @@ export function buildInstancedFlora(spawns: readonly FloraSpawn[]): FloraRenderG
       dummy.rotation.set(0, s.rotationY, 0);
       dummy.scale.setScalar(s.scale);
       dummy.updateMatrix();
-      inst.setMatrixAt(i, dummy.matrix);
+      coniferInst.setMatrixAt(i, dummy.matrix);
 
       tintColor.setRGB(1 + s.tintShift * 0.4, 1 + s.tintShift, 1 + s.tintShift * 0.3);
-      inst.setColorAt(i, tintColor);
+      coniferInst.setColorAt(i, tintColor);
     }
-    inst.instanceMatrix.needsUpdate = true;
-    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    group.add(inst);
+    coniferInst.instanceMatrix.needsUpdate = true;
+    if (coniferInst.instanceColor) coniferInst.instanceColor.needsUpdate = true;
+    group.add(coniferInst);
     disposables.push(coniferGeo, coniferMat);
   }
 
@@ -104,9 +108,9 @@ export function buildInstancedFlora(spawns: readonly FloraSpawn[]): FloraRenderG
       metalness: 0.04,
       flatShading: true,
     });
-    const inst = new THREE.InstancedMesh(boulderGeo, boulderMat, boulders.length);
-    inst.castShadow = true;
-    inst.receiveShadow = true;
+    boulderInst = new THREE.InstancedMesh(boulderGeo, boulderMat, boulders.length);
+    boulderInst.castShadow = true;
+    boulderInst.receiveShadow = true;
 
     for (let i = 0; i < boulders.length; i++) {
       const s = boulders[i];
@@ -114,21 +118,49 @@ export function buildInstancedFlora(spawns: readonly FloraSpawn[]): FloraRenderG
       dummy.rotation.set(s.tintShift, s.rotationY, -s.tintShift);
       dummy.scale.setScalar(s.scale);
       dummy.updateMatrix();
-      inst.setMatrixAt(i, dummy.matrix);
+      boulderInst.setMatrixAt(i, dummy.matrix);
 
       const v = 1 + s.tintShift * 1.4;
       tintColor.setRGB(v, v, v);
-      inst.setColorAt(i, tintColor);
+      boulderInst.setColorAt(i, tintColor);
     }
-    inst.instanceMatrix.needsUpdate = true;
-    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    group.add(inst);
+    boulderInst.instanceMatrix.needsUpdate = true;
+    if (boulderInst.instanceColor) boulderInst.instanceColor.needsUpdate = true;
+    group.add(boulderInst);
     disposables.push(boulderGeo, boulderMat);
   }
+
+  const reground = (terrain: TerrainData): void => {
+    if (coniferInst) {
+      for (let i = 0; i < conifers.length; i++) {
+        const s = conifers[i];
+        const y = terrain.sampleHeight(s.x, s.z);
+        dummy.position.set(s.x, y - 0.06, s.z);
+        dummy.rotation.set(0, s.rotationY, 0);
+        dummy.scale.setScalar(y > terrain.seaLevel + 0.15 ? s.scale : 0);
+        dummy.updateMatrix();
+        coniferInst.setMatrixAt(i, dummy.matrix);
+      }
+      coniferInst.instanceMatrix.needsUpdate = true;
+    }
+    if (boulderInst) {
+      for (let i = 0; i < boulders.length; i++) {
+        const s = boulders[i];
+        const y = terrain.sampleHeight(s.x, s.z);
+        dummy.position.set(s.x, y - 0.12, s.z);
+        dummy.rotation.set(s.tintShift, s.rotationY, -s.tintShift);
+        dummy.scale.setScalar(y > terrain.seaLevel - 0.2 ? s.scale : 0);
+        dummy.updateMatrix();
+        boulderInst.setMatrixAt(i, dummy.matrix);
+      }
+      boulderInst.instanceMatrix.needsUpdate = true;
+    }
+  };
 
   return {
     group,
     totalInstances: conifers.length + boulders.length,
+    reground,
     dispose: () => {
       for (const d of disposables) d.dispose();
     },

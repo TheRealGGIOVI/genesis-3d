@@ -7,6 +7,15 @@ export type CreatureRole = "herbivore" | "predator";
 export type CreatureMorph = 0 | 1 | 2 | 3 | 4 | 5;
 export type SimSpeed = 1 | 2 | 4;
 export type CatastropheType = "none" | "ice_age" | "meteor" | "drought";
+export type FieldTool =
+  | "inspect"
+  | "raise"
+  | "lower"
+  | "food"
+  | "oasis"
+  | "spawn"
+  | "lure"
+  | "hazard";
 
 export const MORPH_NAMES: Record<CreatureMorph, string> = {
   0: "Sauropod",
@@ -16,6 +25,22 @@ export const MORPH_NAMES: Record<CreatureMorph, string> = {
   4: "Allosaur",
   5: "Spinosaur",
 };
+
+export interface WorldBeacon {
+  id: number;
+  kind: "lure" | "hazard";
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  remainingSec: number;
+}
+
+export interface EvolutionParams {
+  mutationRate: number;
+  metabolismScale: number;
+  foodAbundance: number;
+}
 
 export interface ClimateCrater {
   x: number;
@@ -74,6 +99,13 @@ export interface BrainConnectionSnapshot {
   enabled: boolean;
 }
 
+export interface InspectedSensorData {
+  heading: number;
+  waterProbes: Array<{ x: number; y: number; z: number; blocked: boolean }>;
+  targetPos: { x: number; y: number; z: number; kind: "food" | "prey" | "lure" } | null;
+  threatPos: { x: number; y: number; z: number; kind: "predator" | "rival" | "hazard" } | null;
+}
+
 export interface InspectedCreatureSnapshot {
   id: number;
   role: CreatureRole;
@@ -96,6 +128,7 @@ export interface InspectedCreatureSnapshot {
   z: number;
   nodes: BrainNodeSnapshot[];
   connections: BrainConnectionSnapshot[];
+  sensors: InspectedSensorData;
 }
 
 export interface EcosystemStats {
@@ -114,6 +147,8 @@ export interface EcosystemStats {
   births: number;
   deaths: number;
   climate: ClimateState;
+  beacons: WorldBeacon[];
+  evolutionParams: EvolutionParams;
   history: PopulationSample[];
   lineage: SpeciesLineageNode[];
 }
@@ -134,7 +169,22 @@ export type WorkerInMessage =
   | { type: "clearCatastrophe" }
   | { type: "selectCreature"; creatureId: number | null }
   | { type: "selectSpeciesChampion"; speciesId: number }
-  | { type: "selectTopChampion" };
+  | { type: "selectTopChampion" }
+  | {
+      type: "sculptTerrain";
+      x: number;
+      z: number;
+      radius: number;
+      deltaHeight: number;
+      fertilityDelta?: number;
+    }
+  | { type: "dropFood"; x: number; z: number; radius: number }
+  | { type: "spawnDinosaur"; morph: CreatureMorph; x: number; z: number }
+  | { type: "cloneCreature"; creatureId: number; count?: number }
+  | { type: "placeBeacon"; kind: "lure" | "hazard"; x: number; z: number }
+  | { type: "clearBeacons" }
+  | { type: "setEvolutionParams"; params: Partial<EvolutionParams> }
+  | { type: "fastForward"; ticks: number };
 
 export type WorkerOutMessage = {
   type: "snapshot";

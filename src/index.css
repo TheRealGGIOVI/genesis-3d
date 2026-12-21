@@ -71,3 +71,26 @@ input[type="range"].solar-scrubber::-moz-range-thumb {
   box-shadow: 0 0 0 2px rgba(94, 234, 212, 0.55);
   cursor: pointer;
 }
+
+/* Sleek abyssal scrollbar for expanded Neural Studio and collapsible drawers */
+.studio-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.studio-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 9999px;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(94, 234, 212, 0.45);
+}
+
+.studio-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}

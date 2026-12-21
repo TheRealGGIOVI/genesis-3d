@@ -311,4 +311,74 @@ describe("Pure Ecosystem Neuroevolution Engine", () => {
     expect(parsed.summary.generations).toBeGreaterThanOrEqual(1);
     expect(parsed.summary.speciesRichness).toBeGreaterThanOrEqual(2);
   });
+
+  it("supports sandbox food drops, exact dinosaur spawning, and clone-and-mutate", () => {
+    const terrain = generateIsland(2048);
+    const world = new EcosystemWorld(terrain, 2048);
+    const spot = world.getLandSpawnPoint(2);
+
+    const foodBefore = world.food.length;
+    world.dropFoodCluster(spot.x, spot.z, 5);
+    expect(world.food.length).toBeGreaterThan(foodBefore);
+
+    const predBefore = world.getStats().predators;
+    const spawned = world.spawnDinosaurAt(4, spot.x, spot.z);
+    expect(spawned.morph).toBe(4);
+    expect(spawned.role).toBe("predator");
+    expect(world.getStats().predators).toBe(predBefore + 1);
+
+    const birthsBefore = world.getStats().births;
+    const clones = world.cloneAndMutateCreature(spawned.id, 3);
+    expect(clones).toHaveLength(3);
+    expect(world.getStats().births).toBe(birthsBefore + 3);
+  });
+
+  it("handles lure/hazard beacons and live terrain sculpting without NaNs", () => {
+    const terrain = generateIsland(3030);
+    const world = new EcosystemWorld(terrain, 3030);
+    const spot = world.getLandSpawnPoint(0);
+
+    world.placeBeacon("lure", spot.x, spot.z);
+    world.placeBeacon("hazard", spot.x + 12, spot.z);
+    expect(world.getStats().beacons).toHaveLength(2);
+
+    world.dropFoodCluster(spot.x, spot.z, 4);
+    world.applyTerrainSculpt(spot.x, spot.z, 10, -24, 0);
+    world.stepMany(20, 1 / 30);
+
+    const stats = world.getStats();
+    expect(stats.beacons[0].remainingSec).toBeLessThan(30);
+    expect(world.terrain.sampleHeight(spot.x, spot.z)).toBeLessThan(0);
+
+    world.clearBeacons();
+    expect(world.getStats().beacons).toHaveLength(0);
+  });
+
+  it("applies Evolution Lab parameters, fast-forward stepping, and exposes live 3D vision sensor rays", () => {
+    const terrain = generateIsland(4040);
+    const world = new EcosystemWorld(terrain, 4040);
+
+    world.setEvolutionParams({
+      mutationRate: 2.2,
+      metabolismScale: 1.35,
+      foodAbundance: 1.4,
+    });
+    const startTick = world.getStats().tick;
+    world.fastForward(180);
+
+    const stats = world.getStats();
+    expect(stats.tick).toBe(startTick + 180);
+    expect(stats.evolutionParams.mutationRate).toBeCloseTo(2.2, 4);
+    expect(stats.evolutionParams.metabolismScale).toBeCloseTo(1.35, 4);
+    expect(stats.evolutionParams.foodAbundance).toBeCloseTo(1.4, 4);
+
+    const target = world.creatures[0];
+    const inspected = world.inspectCreature(target.id);
+    expect(inspected?.sensors.waterProbes).toHaveLength(3);
+    for (const p of inspected!.sensors.waterProbes) {
+      expect(Number.isFinite(p.x)).toBe(true);
+      expect(Number.isFinite(p.y)).toBe(true);
+      expect(Number.isFinite(p.z)).toBe(true);
+    }
+  });
 });

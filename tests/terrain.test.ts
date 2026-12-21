@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Biome, generateIsland } from "../src/sim/terrain";
+import { Biome, generateIsland, sculptTerrain } from "../src/sim/terrain";
 
 describe("Procedural 3D Island Terrain", () => {
   it("generates deterministic heightfields for identical seeds and distinct islands for different seeds", () => {
@@ -64,5 +64,33 @@ describe("Procedural 3D Island Terrain", () => {
       expect(spawn.scale).toBeGreaterThan(0.4);
       expect(spawn.y).toBeCloseTo(island.sampleHeight(spawn.x, spawn.z), 3);
     }
+  });
+
+  it("sculpts mountains, digs channels, paints oasis fertility, and preserves outer ocean rim", () => {
+    const island = generateIsland(2048);
+    const { resolution, heights, fertility, biomes, seaLevel } = island;
+
+    // Raise central point
+    const beforeCenter = island.sampleHeight(0, 0);
+    const changedRaise = sculptTerrain(island, 0, 0, 10, 4.5, 0);
+    expect(changedRaise).toBe(true);
+    expect(island.sampleHeight(0, 0)).toBeGreaterThan(beforeCenter + 3.5);
+
+    // Lower a deep channel below seaLevel at (0, 0)
+    sculptTerrain(island, 0, 0, 10, -25, 0);
+    expect(island.sampleHeight(0, 0)).toBeLessThan(seaLevel - 0.5);
+    const midIdx = Math.floor(resolution / 2) * resolution + Math.floor(resolution / 2);
+    expect(biomes[midIdx]).toBe(Biome.Ocean);
+    expect(fertility[midIdx]).toBe(0);
+
+    // Raise back up and paint fertility oasis
+    sculptTerrain(island, 0, 0, 10, 10, 0.8);
+    expect(island.sampleHeight(0, 0)).toBeGreaterThan(seaLevel + 1.0);
+    expect(fertility[midIdx]).toBeGreaterThan(0.5);
+
+    // Outer perimeter must remain submerged & unmodified even if brush touches the edge
+    const edgeBefore = heights[0];
+    sculptTerrain(island, -70, -70, 20, 15, 1.0);
+    expect(heights[0]).toBe(edgeBefore);
   });
 });

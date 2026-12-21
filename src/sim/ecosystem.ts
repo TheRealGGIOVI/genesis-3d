@@ -10,11 +10,14 @@ import {
   type CreatureMorph,
   type CreatureRole,
   type EcosystemStats,
+  type EvolutionParams,
   FOOD_STRIDE,
   type InspectedCreatureSnapshot,
+  type InspectedSensorData,
   MORPH_NAMES,
   type PopulationSample,
   type SpeciesLineageNode,
+  type WorldBeacon,
 } from "./ecosystemTypes";
 import {
   cloneGenome,
@@ -34,7 +37,7 @@ import {
 } from "./neat";
 import { Mulberry32 } from "./prng";
 import { SpatialHashGrid } from "./spatialHash";
-import type { TerrainData } from "./terrain";
+import { sculptTerrain, type TerrainData } from "./terrain";
 
 const NEAT_INPUTS = 10;
 const NEAT_OUTPUTS = 3;
@@ -149,6 +152,7 @@ export interface Creature {
   genome: NeatGenome;
   brain: CompiledNetwork;
   lastInputs: number[];
+  lastSensors: InspectedSensorData;
   offspringCount: number;
   gaitPhase: number;
   reproduceCooldown: number;
@@ -208,6 +212,19 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${toByte(r)}${toByte(g)}${toByte(b)}`;
 }
 
+function createEmptySensors(): InspectedSensorData {
+  return {
+    heading: 0,
+    waterProbes: [
+      { x: 0, y: 0, z: 0, blocked: false },
+      { x: 0, y: 0, z: 0, blocked: false },
+      { x: 0, y: 0, z: 0, blocked: false },
+    ],
+    targetPos: null,
+    threatPos: null,
+  };
+}
+
 function isHerbivoreMorph(m: number): m is 0 | 1 | 2 {
   return m === 0 || m === 1 || m === 2;
 }
@@ -240,6 +257,7 @@ export class EcosystemWorld {
 
   private nextCreatureId = 1;
   private nextFoodId = 1;
+  private nextBeaconId = 1;
   private tickCount = 0;
   private simTime = 0;
   private births = 0;
@@ -251,6 +269,12 @@ export class EcosystemWorld {
   private glaciation = 0;
   private drought = 0;
   private crater: ClimateCrater | null = null;
+  private readonly beacons: WorldBeacon[] = [];
+  private evolutionParams: EvolutionParams = {
+    mutationRate: 1.0,
+    metabolismScale: 1.0,
+    foodAbundance: 1.0,
+  };
   private readonly history: PopulationSample[] = [];
 
   constructor(terrain: TerrainData, seed = 2048, config: Partial<EcosystemConfig> = {}) {
@@ -446,6 +470,7 @@ export class EcosystemWorld {
       genome,
       brain: compileGenome(genome),
       lastInputs: new Array<number>(NEAT_INPUTS).fill(0),
+      lastSensors: createEmptySensors(),
       offspringCount: 0,
       gaitPhase: this.rng.range(0, Math.PI * 2),
       reproduceCooldown: this.rng.range(0.8, 3.0),
@@ -463,15 +488,173 @@ export class EcosystemWorld {
 
   private mutateChildGenome(genome: NeatGenome, role: CreatureRole): boolean {
     const tracker = role === "herbivore" ? this.herbivoreTracker : this.predatorTracker;
-    mutateWeights(genome, this.rng, 0.85, 0.28);
+    const mRate = this.evolutionParams.mutationRate;
+    mutateWeights(genome, this.rng, Math.min(0.98, 0.85 * mRate), 0.28 * Math.min(2.2, mRate));
     let structural = false;
-    if (this.rng.next() < 0.14) {
+    if (this.rng.next() < Math.min(0.55, 0.14 * mRate)) {
       structural = mutateAddConnection(genome, tracker, this.rng) || structural;
     }
-    if (this.rng.next() < 0.07) {
+    if (this.rng.next() < Math.min(0.32, 0.07 * mRate)) {
       structural = mutateAddNode(genome, tracker, this.rng) || structural;
     }
     return structural;
+  }
+
+  applyTerrainSculpt(
+    x: number,
+    z: number,
+    radius: number,
+    deltaHeight: number,
+    fertilityDelta = 0,
+  ): void {
+    const changed = sculptTerrain(this.terrain, x, z, radius, deltaHeight, fertilityDelta);
+    if (!changed) return;
+
+    // Remove submerged cycads & re-ground remaining blooms and creatures
+    let writeFood = 0;
+    for (let i = 0; i < this.food.length; i++) {
+      const f = this.food[i];
+      f.y = this.terrain.sampleHeight(f.x, f.z);
+      if (f.y > this.terrain.seaLevel + 0.15) {
+        this.food[writeFood++] = f;
+      }
+    }
+    this.food.length = writeFood;
+
+    for (let i = 0; i < this.creatures.length; i++) {
+      const c = this.creatures[i];
+      c.y = this.terrain.sampleHeight(c.x, c.z);
+    }
+
+    for (let i = 0; i < this.beacons.length; i++) {
+      this.beacons[i].y = this.terrain.sampleHeight(this.beacons[i].x, this.beacons[i].z);
+    }
+
+    // Rebuild spawn cache so newly raised land/oases naturally grow flora
+    this.landPoints.length = 0;
+    this.buildLandSpawnCache();
+  }
+
+  dropFoodCluster(x: number, z: number, radius = 4.5): number {
+    const cap = this.config.maxFood + 45;
+    let added = 0;
+    for (let i = 0; i < 5 && this.food.length < cap; i++) {
+      const ang = this.rng.range(0, Math.PI * 2);
+      const r = this.rng.range(0, Math.max(1, radius * 0.8));
+      const fx = clamp(x + Math.cos(ang) * r, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+      const fz = clamp(z + Math.sin(ang) * r, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+      const fy = this.terrain.sampleHeight(fx, fz);
+      if (fy > this.terrain.seaLevel + 0.12) {
+        this.spawnFood(fx, fz, 0.92);
+        added++;
+      }
+    }
+    return added;
+  }
+
+  spawnDinosaurAt(morph: CreatureMorph, x: number, z: number): Creature {
+    const role: CreatureRole = isHerbivoreMorph(morph) ? "herbivore" : "predator";
+    const safeX = clamp(x, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+    const safeZ = clamp(z, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+    return this.spawnCreature(
+      role,
+      safeX,
+      safeZ,
+      role === "herbivore" ? 102 : 126,
+      undefined,
+      Math.max(1, this.maxGeneration),
+      morph,
+    );
+  }
+
+  cloneAndMutateCreature(id: number, count = 3): number[] {
+    let sourceGenome: NeatGenome | null = null;
+    let role: CreatureRole = "herbivore";
+    let morph: CreatureMorph = 0;
+    let originX = 0;
+    let originZ = 0;
+    let baseGen = 1;
+
+    const living = this.creatures.find((c) => c.id === id && !c.dead);
+    if (living) {
+      sourceGenome = living.genome;
+      role = living.role;
+      morph = living.morph;
+      originX = living.x;
+      originZ = living.z;
+      baseGen = living.generation;
+    } else {
+      const dead = this.deceasedCache.get(id);
+      if (!dead) return [];
+      role = dead.role;
+      morph = dead.morph;
+      originX = dead.x;
+      originZ = dead.z;
+      baseGen = dead.generation;
+      const topLive = this.creatures.find((c) => !c.dead && c.role === role);
+      if (!topLive) return [];
+      sourceGenome = topLive.genome;
+    }
+
+    const createdIds: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const childGenome = cloneGenome(sourceGenome);
+      this.mutateChildGenome(childGenome, role);
+      const ang = (i / Math.max(1, count)) * Math.PI * 2 + this.rng.range(-0.3, 0.3);
+      const cx = clamp(originX + Math.cos(ang) * 2.2, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+      const cz = clamp(originZ + Math.sin(ang) * 2.2, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+      const clone = this.spawnCreature(
+        role,
+        cx,
+        cz,
+        role === "herbivore" ? 96 : 120,
+        childGenome,
+        baseGen + 1,
+        morph,
+      );
+      this.births++;
+      createdIds.push(clone.id);
+    }
+    return createdIds;
+  }
+
+  placeBeacon(kind: "lure" | "hazard", x: number, z: number): WorldBeacon {
+    const safeX = clamp(x, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+    const safeZ = clamp(z, -this.terrain.worldSize * 0.46, this.terrain.worldSize * 0.46);
+    const beacon: WorldBeacon = {
+      id: this.nextBeaconId++,
+      kind,
+      x: safeX,
+      y: this.terrain.sampleHeight(safeX, safeZ),
+      z: safeZ,
+      radius: kind === "lure" ? 30 : 24,
+      remainingSec: 30,
+    };
+    this.beacons.push(beacon);
+    if (this.beacons.length > 6) {
+      this.beacons.shift();
+    }
+    return beacon;
+  }
+
+  clearBeacons(): void {
+    this.beacons.length = 0;
+  }
+
+  setEvolutionParams(params: Partial<EvolutionParams>): void {
+    if (params.mutationRate !== undefined) {
+      this.evolutionParams.mutationRate = clamp(params.mutationRate, 0.25, 3.0);
+    }
+    if (params.metabolismScale !== undefined) {
+      this.evolutionParams.metabolismScale = clamp(params.metabolismScale, 0.5, 2.0);
+    }
+    if (params.foodAbundance !== undefined) {
+      this.evolutionParams.foodAbundance = clamp(params.foodAbundance, 0.4, 2.0);
+    }
+  }
+
+  fastForward(ticks: number): void {
+    this.stepMany(Math.max(1, Math.min(1500, Math.round(ticks))), 1 / 30);
   }
 
   setDaylight(value: number): void {
@@ -582,11 +765,27 @@ export class EcosystemWorld {
       }
     }
 
+    // Decrement & prune active lure / hazard beacons
+    if (this.beacons.length > 0) {
+      let writeB = 0;
+      for (let i = 0; i < this.beacons.length; i++) {
+        const b = this.beacons[i];
+        b.remainingSec -= dt;
+        if (b.remainingSec > 0) {
+          this.beacons[writeB++] = b;
+        }
+      }
+      this.beacons.length = writeB;
+    }
+
     const isNight = this.daylight < 0.36;
     const effectiveMaxFood =
       this.config.maxFood <= 0
         ? 0
-        : Math.max(12, Math.round(this.config.maxFood * (1 - 0.65 * this.drought)));
+        : Math.max(
+            12,
+            Math.round(this.config.maxFood * this.evolutionParams.foodAbundance * (1 - 0.65 * this.drought)),
+          );
 
     this.creatureGrid.clear();
     for (let i = 0; i < this.creatures.length; i++) {
@@ -632,27 +831,29 @@ export class EcosystemWorld {
 
       const sinH = Math.sin(c.heading);
       const cosH = Math.cos(c.heading);
-      const hAhead = this.terrain.sampleHeight(c.x + sinH * 3.6, c.z + cosH * 3.6);
+      const probeAheadX = c.x + sinH * 3.6;
+      const probeAheadZ = c.z + cosH * 3.6;
+      const hAhead = this.terrain.sampleHeight(probeAheadX, probeAheadZ);
       const waterAhead = hAhead < this.terrain.seaLevel + 0.25 ? 1 : -1;
 
       const leftAngle = c.heading - 0.62;
-      const hLeft = this.terrain.sampleHeight(
-        c.x + Math.sin(leftAngle) * 3.3,
-        c.z + Math.cos(leftAngle) * 3.3,
-      );
+      const probeLeftX = c.x + Math.sin(leftAngle) * 3.3;
+      const probeLeftZ = c.z + Math.cos(leftAngle) * 3.3;
+      const hLeft = this.terrain.sampleHeight(probeLeftX, probeLeftZ);
       const waterLeft = hLeft < this.terrain.seaLevel + 0.25 ? 1 : -1;
 
       const rightAngle = c.heading + 0.62;
-      const hRight = this.terrain.sampleHeight(
-        c.x + Math.sin(rightAngle) * 3.3,
-        c.z + Math.cos(rightAngle) * 3.3,
-      );
+      const probeRightX = c.x + Math.sin(rightAngle) * 3.3;
+      const probeRightZ = c.z + Math.cos(rightAngle) * 3.3;
+      const hRight = this.terrain.sampleHeight(probeRightX, probeRightZ);
       const waterRight = hRight < this.terrain.seaLevel + 0.25 ? 1 : -1;
 
       let targetDist = senseRadius;
       let targetAngleSin = 0;
       let targetAngleCos = 1;
       let threatAngleSin = 0;
+      let sensedTargetPos: InspectedSensorData["targetPos"] = null;
+      let sensedThreatPos: InspectedSensorData["threatPos"] = null;
 
       let closestTargetSq = senseRadius * senseRadius;
       let nearestFood: FoodNode | null = null;
@@ -678,6 +879,12 @@ export class EcosystemWorld {
           const rel = normalizeAngle(Math.atan2(nearestFood.x - c.x, nearestFood.z - c.z) - c.heading);
           targetAngleSin = Math.sin(rel);
           targetAngleCos = Math.cos(rel);
+          sensedTargetPos = {
+            x: nearestFood.x,
+            y: nearestFood.y,
+            z: nearestFood.z,
+            kind: "food",
+          };
         }
 
         const nearbyCreatures = this.creatureGrid.queryRadius(c.x, c.z, 20.0);
@@ -699,6 +906,12 @@ export class EcosystemWorld {
           const threatProx = 1 - clamp(nearestThreatDist / 20.0, 0, 1);
           const rel = normalizeAngle(Math.atan2(nearestPred.x - c.x, nearestPred.z - c.z) - c.heading);
           threatAngleSin = Math.sin(rel) * threatProx;
+          sensedThreatPos = {
+            x: nearestPred.x,
+            y: nearestPred.y,
+            z: nearestPred.z,
+            kind: "predator",
+          };
         }
       } else {
         const nearbyCreatures = this.creatureGrid.queryRadius(c.x, c.z, senseRadius);
@@ -727,6 +940,12 @@ export class EcosystemWorld {
           const rel = normalizeAngle(Math.atan2(nearestPrey.x - c.x, nearestPrey.z - c.z) - c.heading);
           targetAngleSin = Math.sin(rel);
           targetAngleCos = Math.cos(rel);
+          sensedTargetPos = {
+            x: nearestPrey.x,
+            y: nearestPrey.y,
+            z: nearestPrey.z,
+            kind: "prey",
+          };
         }
         if (nearestPeerPred) {
           const sepProx = 1 - clamp(Math.sqrt(closestOtherPredSq) / 10.0, 0, 1);
@@ -734,8 +953,75 @@ export class EcosystemWorld {
             Math.atan2(nearestPeerPred.x - c.x, nearestPeerPred.z - c.z) - c.heading,
           );
           threatAngleSin = Math.sin(rel) * sepProx;
+          sensedThreatPos = {
+            x: nearestPeerPred.x,
+            y: nearestPeerPred.y,
+            z: nearestPeerPred.z,
+            kind: "rival",
+          };
         }
       }
+
+      // Lure / Hazard beacon sensory integration & physical hazard stress
+      if (this.beacons.length > 0) {
+        let bestLure: WorldBeacon | null = null;
+        let bestLureDist = Infinity;
+        let bestHazard: WorldBeacon | null = null;
+        let bestHazardDist = Infinity;
+
+        for (let bIdx = 0; bIdx < this.beacons.length; bIdx++) {
+          const b = this.beacons[bIdx];
+          const d = Math.hypot(b.x - c.x, b.z - c.z);
+          if (d <= b.radius) {
+            if (b.kind === "lure" && d < bestLureDist) {
+              bestLureDist = d;
+              bestLure = b;
+            } else if (b.kind === "hazard" && d < bestHazardDist) {
+              bestHazardDist = d;
+              bestHazard = b;
+            }
+          }
+        }
+
+        if (bestLure && (!sensedTargetPos || bestLureDist < targetDist)) {
+          targetDist = bestLureDist;
+          const rel = normalizeAngle(Math.atan2(bestLure.x - c.x, bestLure.z - c.z) - c.heading);
+          targetAngleSin = Math.sin(rel);
+          targetAngleCos = Math.cos(rel);
+          sensedTargetPos = {
+            x: bestLure.x,
+            y: bestLure.y,
+            z: bestLure.z,
+            kind: "lure",
+          };
+        }
+        if (bestHazard) {
+          const hProx = 1 - clamp(bestHazardDist / bestHazard.radius, 0, 1);
+          const rel = normalizeAngle(Math.atan2(bestHazard.x - c.x, bestHazard.z - c.z) - c.heading);
+          threatAngleSin = Math.sin(rel) * Math.max(0.65, hProx);
+          sensedThreatPos = {
+            x: bestHazard.x,
+            y: bestHazard.y,
+            z: bestHazard.z,
+            kind: "hazard",
+          };
+          nearestThreatDist = Math.min(nearestThreatDist, bestHazardDist);
+          if (bestHazardDist < 5.5) {
+            c.energy -= 10.0 * dt;
+          }
+        }
+      }
+
+      c.lastSensors = {
+        heading: c.heading,
+        waterProbes: [
+          { x: probeAheadX, y: hAhead, z: probeAheadZ, blocked: waterAhead > 0 },
+          { x: probeLeftX, y: hLeft, z: probeLeftZ, blocked: waterLeft > 0 },
+          { x: probeRightX, y: hRight, z: probeRightZ, blocked: waterRight > 0 },
+        ],
+        targetPos: sensedTargetPos,
+        threatPos: sensedThreatPos,
+      };
 
       this.inputsBuf[0] = clamp(c.energy / c.maxEnergy, 0, 1);
       this.inputsBuf[1] = clamp(c.speed / maxSpeed, 0, 1);
@@ -839,7 +1125,12 @@ export class EcosystemWorld {
       const iceMetabolicFactor = 1.0 + 0.75 * this.glaciation;
       const baseMetabolism = isHerb ? 1.85 : 2.35;
       const moveMetabolism = (isHerb ? 0.04 : 0.05) * c.speed * c.speed;
-      c.energy -= (baseMetabolism + moveMetabolism) * sleepEnergyFactor * iceMetabolicFactor * dt;
+      c.energy -=
+        (baseMetabolism + moveMetabolism) *
+        sleepEnergyFactor *
+        iceMetabolicFactor *
+        this.evolutionParams.metabolismScale *
+        dt;
       c.genome.fitness += dt * 0.65;
 
       if (c.energy <= 0) {
@@ -1017,6 +1308,7 @@ export class EcosystemWorld {
       genome,
       brain: compileGenome(genome),
       lastInputs: new Array<number>(NEAT_INPUTS).fill(0),
+      lastSensors: createEmptySensors(),
       offspringCount: 0,
       gaitPhase: this.rng.range(0, Math.PI * 2),
       reproduceCooldown: this.rng.range(1.6, 3.8),
@@ -1306,6 +1598,12 @@ export class EcosystemWorld {
       z: c.z,
       nodes,
       connections,
+      sensors: {
+        heading: c.lastSensors.heading,
+        waterProbes: c.lastSensors.waterProbes.map((p) => ({ ...p })),
+        targetPos: c.lastSensors.targetPos ? { ...c.lastSensors.targetPos } : null,
+        threatPos: c.lastSensors.threatPos ? { ...c.lastSensors.threatPos } : null,
+      },
     };
   }
 
@@ -1442,6 +1740,8 @@ export class EcosystemWorld {
       births: this.births,
       deaths: this.deaths,
       climate: this.getClimateState(),
+      beacons: this.beacons.map((b) => ({ ...b })),
+      evolutionParams: { ...this.evolutionParams },
       history: this.history.slice(),
       lineage: this.getLineageSnapshot(),
     };

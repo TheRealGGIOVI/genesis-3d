@@ -1,4 +1,4 @@
-/** Dedicated module Web Worker running deterministic 30Hz NEAT ecosystem, circadian & climate logic. */
+/** Dedicated module Web Worker running deterministic 30Hz NEAT ecosystem & sandbox actions. */
 
 import { EcosystemWorld } from "./ecosystem";
 import type { CatastropheType, SimSpeed, WorkerInMessage, WorkerOutMessage } from "./ecosystemTypes";
@@ -92,6 +92,32 @@ ctx.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
     emitSnapshot();
   } else if (msg.type === "selectTopChampion") {
     selectedCreatureId = world?.getTopChampionId() ?? null;
+    emitSnapshot();
+  } else if (msg.type === "sculptTerrain") {
+    world?.applyTerrainSculpt(msg.x, msg.z, msg.radius, msg.deltaHeight, msg.fertilityDelta ?? 0);
+    emitSnapshot();
+  } else if (msg.type === "dropFood") {
+    world?.dropFoodCluster(msg.x, msg.z, msg.radius);
+    emitSnapshot();
+  } else if (msg.type === "spawnDinosaur") {
+    const spawned = world?.spawnDinosaurAt(msg.morph, msg.x, msg.z);
+    if (spawned) selectedCreatureId = spawned.id;
+    emitSnapshot();
+  } else if (msg.type === "cloneCreature") {
+    const ids = world?.cloneAndMutateCreature(msg.creatureId, msg.count ?? 3) ?? [];
+    if (ids.length > 0 && selectedCreatureId === null) selectedCreatureId = ids[0];
+    emitSnapshot();
+  } else if (msg.type === "placeBeacon") {
+    world?.placeBeacon(msg.kind, msg.x, msg.z);
+    emitSnapshot();
+  } else if (msg.type === "clearBeacons") {
+    world?.clearBeacons();
+    emitSnapshot();
+  } else if (msg.type === "setEvolutionParams") {
+    world?.setEvolutionParams(msg.params);
+    emitSnapshot();
+  } else if (msg.type === "fastForward") {
+    world?.fastForward(msg.ticks);
     emitSnapshot();
   }
 };

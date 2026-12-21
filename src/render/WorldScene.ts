@@ -3,19 +3,25 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Timer } from "three/addons/misc/Timer.js";
-import { generateIsland, type TerrainData } from "../sim/terrain";
+import { ProceduralSoundscape } from "../audio/soundscape";
+import { generateIsland, sculptTerrain, type TerrainData } from "../sim/terrain";
 import type {
   CatastropheType,
   ClimateCrater,
   ClimateState,
+  CreatureMorph,
   EcosystemStats,
+  EvolutionParams,
+  FieldTool,
   InspectedCreatureSnapshot,
   SimSpeed,
   WorkerInMessage,
   WorkerOutMessage,
+  WorldBeacon,
 } from "../sim/ecosystemTypes";
 import { CatastropheVfx } from "./catastropheVfx";
 import { EcosystemRenderer } from "./ecosystemRenderer";
+import { FieldLabRenderer } from "./fieldLabRenderer";
 import { buildInstancedFlora, type FloraRenderGroup } from "./floraRenderer";
 import { computeSolarState, createSkyDome } from "./skyShader";
 import { buildTerrainResources } from "./terrainMesh";
@@ -54,11 +60,26 @@ export class WorldScene {
   private terrainApplyClimate:
     | ((glaciation: number, drought: number, crater: ClimateCrater | null) => void)
     | null = null;
+  private terrainSyncFromData: (() => void) | null = null;
   private floraGroup: FloraRenderGroup | null = null;
   private terrainData: TerrainData;
   private readonly ecosystemRenderer: EcosystemRenderer;
   private readonly catastropheVfx: CatastropheVfx;
+  private readonly fieldLab: FieldLabRenderer;
+  private readonly soundscape: ProceduralSoundscape;
   private readonly worker: Worker;
+
+  private activeTool: FieldTool = "inspect";
+  private brushRadius = 8;
+  private spawnMorph: CreatureMorph = 0;
+  private isPainting = false;
+  private lastPaintTimeMs = 0;
+  private latestBeacons: WorldBeacon[] = [];
+  private latestInspected: InspectedCreatureSnapshot | null = null;
+  private latestDaylight = 1;
+  private readonly seaPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private readonly tmpBrushHit = new THREE.Vector3();
+  private readonly tmpLivePos = new THREE.Vector3();
 
   private solarPaused = false;
   private simPaused = false;
@@ -185,8 +206,14 @@ export class WorldScene {
     this.catastropheVfx = new CatastropheVfx();
     this.scene.add(this.catastropheVfx.group);
 
+    this.fieldLab = new FieldLabRenderer();
+    this.scene.add(this.fieldLab.group);
+
+    this.soundscape = new ProceduralSoundscape();
+
     const initialSolar = computeSolarState(this.timeOfDay);
     this.lastSentDaylight = initialSolar.daylight;
+    this.latestDaylight = initialSolar.daylight;
 
     this.worker = new Worker(new URL("../sim/ecosystem.worker.ts", import.meta.url), {
       type: "module",
@@ -201,6 +228,8 @@ export class WorldScene {
           msg.foodCount,
         );
         this.latestClimate = msg.stats.climate;
+        this.latestBeacons = msg.stats.beacons;
+        this.fieldLab.recordTrailSnapshot(msg.creatures, msg.creatureCount, this.simPaused ? 0 : 1 / 30);
         this.terrainApplyClimate?.(
           this.latestClimate.glaciation,
           this.latestClimate.drought,
@@ -215,6 +244,7 @@ export class WorldScene {
           this.ecosystemCallback?.(msg.stats);
         }
         if (msg.inspected) {
+          this.latestInspected = msg.inspected;
           this.selectedCreatureId = msg.inspected.id;
           this.ecosystemRenderer.setSelectedCreatureId(
             msg.inspected.alive ? msg.inspected.id : null,
@@ -246,10 +276,11 @@ export class WorldScene {
   }
 
   private mountIslandResources(terrain: TerrainData): void {
-    const { mesh, heightTexture, applyClimate } = buildTerrainResources(terrain);
+    const { mesh, heightTexture, applyClimate, syncFromTerrain } = buildTerrainResources(terrain);
     this.terrainMesh = mesh;
     this.terrainHeightTex = heightTexture;
     this.terrainApplyClimate = applyClimate;
+    this.terrainSyncFromData = syncFromTerrain;
     this.scene.add(mesh);
 
     const water = createOceanWater(heightTexture, terrain.worldSize);
@@ -285,13 +316,69 @@ export class WorldScene {
     }
   }
 
+  private raycastTerrainPoint(event: PointerEvent, out: THREE.Vector3): boolean {
+    this.setPointerNdc(event);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    if (this.terrainMesh) {
+      const hits = this.raycaster.intersectObject(this.terrainMesh, false);
+      if (hits.length > 0) {
+        out.copy(hits[0].point);
+        return true;
+      }
+    }
+    return this.raycaster.ray.intersectPlane(this.seaPlane, out) !== null;
+  }
+
+  private applyToolStamp(pt: THREE.Vector3): void {
+    const t = this.activeTool;
+    if (t === "raise" || t === "lower" || t === "oasis") {
+      const deltaH = t === "raise" ? 0.65 : t === "lower" ? -0.65 : 0;
+      const fertDelta = t === "oasis" ? 0.5 : 0;
+      sculptTerrain(this.terrainData, pt.x, pt.z, this.brushRadius, deltaH, fertDelta);
+      this.terrainSyncFromData?.();
+      this.floraGroup?.reground(this.terrainData);
+      this.postWorker({
+        type: "sculptTerrain",
+        x: pt.x,
+        z: pt.z,
+        radius: this.brushRadius,
+        deltaHeight: deltaH,
+        fertilityDelta: fertDelta,
+      });
+    } else if (t === "food") {
+      this.postWorker({ type: "dropFood", x: pt.x, z: pt.z, radius: this.brushRadius * 0.6 });
+    } else if (t === "spawn") {
+      this.postWorker({ type: "spawnDinosaur", morph: this.spawnMorph, x: pt.x, z: pt.z });
+    } else if (t === "lure" || t === "hazard") {
+      this.postWorker({ type: "placeBeacon", kind: t, x: pt.x, z: pt.z });
+    }
+  }
+
   private readonly handlePointerDown = (event: PointerEvent): void => {
     this.pointerDownX = event.clientX;
     this.pointerDownY = event.clientY;
     this.pointerDownButton = event.button;
+
+    if (event.button === 0 && this.activeTool !== "inspect") {
+      if (this.raycastTerrainPoint(event, this.tmpBrushHit)) {
+        this.applyToolStamp(this.tmpBrushHit);
+        this.lastPaintTimeMs = performance.now();
+        this.fieldLab.setBrushState(this.activeTool, this.brushRadius, this.tmpBrushHit);
+      }
+      if (
+        this.activeTool === "raise" ||
+        this.activeTool === "lower" ||
+        this.activeTool === "oasis" ||
+        this.activeTool === "food"
+      ) {
+        this.isPainting = true;
+      }
+    }
   };
 
   private readonly handlePointerUp = (event: PointerEvent): void => {
+    this.isPainting = false;
+    if (this.activeTool !== "inspect") return;
     if (this.pointerDownButton !== 0 || event.button !== 0) return;
     if (Math.hypot(event.clientX - this.pointerDownX, event.clientY - this.pointerDownY) >= 6) {
       return;
@@ -307,6 +394,20 @@ export class WorldScene {
   };
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
+    if (this.activeTool !== "inspect") {
+      const hit = this.raycastTerrainPoint(event, this.tmpBrushHit);
+      this.fieldLab.setBrushState(this.activeTool, this.brushRadius, hit ? this.tmpBrushHit : null);
+      this.renderer.domElement.style.cursor = hit ? "crosshair" : "";
+      if (this.isPainting && hit && (event.buttons & 1) === 1) {
+        const now = performance.now();
+        if (now - this.lastPaintTimeMs >= 65) {
+          this.lastPaintTimeMs = now;
+          this.applyToolStamp(this.tmpBrushHit);
+        }
+      }
+      return;
+    }
+
     if (event.buttons !== 0) return;
     const now = performance.now();
     if (now - this.lastHoverCheckMs < 75) return;
@@ -336,9 +437,68 @@ export class WorldScene {
     this.ecosystemRenderer.setSelectedCreatureId(id);
     if (id === null) {
       this.followSelected = false;
+      this.latestInspected = null;
       this.inspectedCallback?.(null);
     }
     this.postWorker({ type: "selectCreature", creatureId: id });
+  }
+
+  setFieldTool(tool: FieldTool): void {
+    this.activeTool = tool;
+    this.isPainting = false;
+    if (tool === "inspect") {
+      this.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+      this.fieldLab.setBrushState("inspect", this.brushRadius, null);
+      this.renderer.domElement.style.cursor = "";
+    } else {
+      // Left-drag sculpts/paints while right-drag smoothly orbits camera
+      this.controls.mouseButtons = {
+        LEFT: null as unknown as THREE.MOUSE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    }
+  }
+
+  setBrushRadius(radius: number): void {
+    this.brushRadius = Math.max(4, Math.min(18, radius));
+  }
+
+  setSpawnMorph(morph: CreatureMorph): void {
+    this.spawnMorph = morph;
+  }
+
+  cloneInspectedCreature(count = 3): void {
+    if (this.selectedCreatureId === null) return;
+    this.postWorker({ type: "cloneCreature", creatureId: this.selectedCreatureId, count });
+  }
+
+  clearBeacons(): void {
+    this.postWorker({ type: "clearBeacons" });
+  }
+
+  setEvolutionParams(params: Partial<EvolutionParams>): void {
+    this.postWorker({ type: "setEvolutionParams", params });
+  }
+
+  fastForward(ticks = 900): void {
+    this.postWorker({ type: "fastForward", ticks });
+  }
+
+  setVisionEnabled(enabled: boolean): void {
+    this.fieldLab.setVisionEnabled(enabled);
+  }
+
+  setTrailsEnabled(enabled: boolean): void {
+    this.fieldLab.setTrailsEnabled(enabled);
+  }
+
+  setAudioEnabled(enabled: boolean): void {
+    this.soundscape.setEnabled(enabled);
   }
 
   selectSpeciesChampion(speciesId: number): void {
@@ -386,6 +546,9 @@ export class WorldScene {
   regenerateIsland(seed: number): TerrainData {
     this.unmountIslandResources();
     this.ecosystemRenderer.reset();
+    this.fieldLab.reset();
+    this.latestBeacons = [];
+    this.latestInspected = null;
     this.selectedCreatureId = null;
     this.followSelected = false;
     this.hasPrevFollowPos = false;
@@ -426,6 +589,7 @@ export class WorldScene {
         }
       }
       this.catastropheVfx.triggerMeteorVisual(new THREE.Vector3(bestX, bestY, bestZ));
+      this.soundscape.playMeteorBoom();
       this.postWorker({ type: "triggerCatastrophe", kind: "meteor", x: bestX, z: bestZ });
       return;
     }
@@ -494,6 +658,7 @@ export class WorldScene {
       this.water.uniforms.uSkyZenith.value.copy(state.skyZenith);
     }
 
+    this.latestDaylight = state.daylight;
     this.ecosystemRenderer.setNightGlow(1 - state.daylight);
 
     if (Math.abs(state.daylight - this.lastSentDaylight) >= 0.03) {
@@ -532,6 +697,17 @@ export class WorldScene {
 
     this.ecosystemRenderer.update(this.simPaused ? 0 : dt, elapsed, this.terrainData);
     this.catastropheVfx.update(this.simPaused ? 0 : dt, this.latestClimate.glaciation);
+    this.soundscape.update(this.latestDaylight, this.latestClimate.glaciation);
+
+    let livePos: THREE.Vector3 | null = null;
+    if (
+      this.latestInspected &&
+      this.latestInspected.alive &&
+      this.ecosystemRenderer.getCreatureWorldPosition(this.latestInspected.id, this.tmpLivePos)
+    ) {
+      livePos = this.tmpLivePos;
+    }
+    this.fieldLab.update(elapsed, this.latestBeacons, this.latestInspected, livePos);
 
     if (
       this.followSelected &&
@@ -604,6 +780,8 @@ export class WorldScene {
     this.worker.terminate();
     this.ecosystemRenderer.dispose();
     this.catastropheVfx.dispose();
+    this.fieldLab.dispose();
+    this.soundscape.dispose();
     this.resizeObserver.disconnect();
     this.timer.disconnect();
     this.timer.dispose();

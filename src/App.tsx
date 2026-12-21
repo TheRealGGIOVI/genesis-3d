@@ -1,12 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Compass,
-  Crosshair,
   Download,
   Eye,
   EyeOff,
   Flame,
-  GitBranch,
   Moon,
   Pause,
   Play,
@@ -15,15 +13,22 @@ import {
   Snowflake,
   Sun,
   SunMedium,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
-import { NeuralBrain3D } from "./components/NeuralBrain3D";
+import { BrainInspectorPanel } from "./components/BrainInspectorPanel";
+import { BrainModal } from "./components/BrainModal";
+import { FieldLabDrawer } from "./components/FieldLabDrawer";
 import { SpeciesCladogram } from "./components/SpeciesCladogram";
 import { WorldScene, type CameraPreset, type SceneTelemetry } from "./render/WorldScene";
 import { buildEvolutionJsonReport, formatEvolutionCsv } from "./sim/benchmark";
 import type {
   CatastropheType,
+  CreatureMorph,
   EcosystemStats,
+  EvolutionParams,
+  FieldTool,
   InspectedCreatureSnapshot,
   PopulationSample,
   SimSpeed,
@@ -52,6 +57,12 @@ const INITIAL_ECOSYSTEM: EcosystemStats = {
     drought: 0,
     crater: null,
     daylight: 1,
+  },
+  beacons: [],
+  evolutionParams: {
+    mutationRate: 1.0,
+    metabolismScale: 1.0,
+    foodAbundance: 1.0,
   },
   history: [],
   lineage: [],
@@ -180,27 +191,6 @@ function PopulationSparkline({ history }: { history: PopulationSample[] }) {
   );
 }
 
-function MotorBar({ label, value }: { label: string; value: number }) {
-  const clamped = Math.max(-1, Math.min(1, value));
-  const pct = Math.abs(clamped) * 50;
-  const left = clamped >= 0 ? 50 : 50 - pct;
-  return (
-    <div className="flex items-center gap-2 text-[11px] tabular-nums">
-      <span className="w-14 shrink-0 text-slate-400">{label}</span>
-      <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
-        <div className="absolute inset-y-0 left-1/2 w-px bg-white/25" />
-        <div
-          className={`absolute inset-y-0 rounded-full transition-all duration-75 ${
-            clamped >= 0 ? "bg-[#4ecdc4]" : "bg-[#fb7185]"
-          }`}
-          style={{ left: `${left}%`, width: `${pct}%` }}
-        />
-      </div>
-      <span className="w-9 text-right text-slate-300">{clamped.toFixed(2)}</span>
-    </div>
-  );
-}
-
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<WorldScene | null>(null);
@@ -220,6 +210,9 @@ export default function App() {
       initialTime: hasCustomTime ? ((parsedTime % 1) + 1) % 1 : 0.42,
       freezeSolar: hasCustomTime,
       wantsInspectChampion: params.get("inspect") === "champion",
+      wantsExpandBrain: params.get("expand") === "1",
+      wantsLabOpen: params.get("lab") === "open",
+      wantsTrails: params.get("trails") === "1",
       initialClimate: validClimate,
     };
   }, []);
@@ -237,6 +230,17 @@ export default function App() {
   const [ecosystem, setEcosystem] = useState<EcosystemStats>(INITIAL_ECOSYSTEM);
   const [inspected, setInspected] = useState<InspectedCreatureSnapshot | null>(null);
   const [followSelected, setFollowSelected] = useState(false);
+  const [brainExpanded, setBrainExpanded] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(false);
+
+  // Field Lab collapsible sandbox state (collapsed by default)
+  const [labOpen, setLabOpen] = useState(initialParams.wantsLabOpen);
+  const [activeTool, setActiveTool] = useState<FieldTool>("inspect");
+  const [brushRadius, setBrushRadius] = useState(8);
+  const [spawnMorph, setSpawnMorph] = useState<CreatureMorph>(0);
+  const [visionEnabled, setVisionEnabled] = useState(true);
+  const [trailsEnabled, setTrailsEnabled] = useState(initialParams.wantsTrails);
+
   const [telemetry, setTelemetry] = useState<SceneTelemetry>({
     fps: 60,
     drawCalls: 0,
@@ -263,15 +267,24 @@ export default function App() {
         ) {
           autoInspectTriggeredRef.current = true;
           world.selectTopChampion();
+          if (initialParams.wantsExpandBrain) {
+            setBrainExpanded(true);
+          }
         }
       },
       onInspectedCreature: (snap) => {
         setInspected(snap);
-        if (!snap) setFollowSelected(false);
+        if (!snap) {
+          setFollowSelected(false);
+          setBrainExpanded(false);
+        }
       },
     });
     if (initialParams.freezeSolar) {
       world.setSolarPaused(true);
+    }
+    if (initialParams.wantsTrails) {
+      world.setTrailsEnabled(true);
     }
     sceneRef.current = world;
 
@@ -280,6 +293,22 @@ export default function App() {
       sceneRef.current = null;
     };
   }, [initialParams]);
+
+  // Escape exits expanded modal or resets active paint tool cleanly back to Inspect
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (brainExpanded) {
+          setBrainExpanded(false);
+        } else if (activeTool !== "inspect") {
+          setActiveTool("inspect");
+          sceneRef.current?.setFieldTool("inspect");
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [brainExpanded, activeTool]);
 
   const handleToggleSimPlay = () => {
     const next = !simPaused;
@@ -321,11 +350,13 @@ export default function App() {
     setEcosystem(INITIAL_ECOSYSTEM);
     setInspected(null);
     setFollowSelected(false);
+    setBrainExpanded(false);
     sceneRef.current?.regenerateIsland(nextSeed);
   };
 
   const handleCloseInspector = () => {
     setFollowSelected(false);
+    setBrainExpanded(false);
     setInspected(null);
     sceneRef.current?.selectCreature(null);
   };
@@ -354,6 +385,51 @@ export default function App() {
     sceneRef.current?.clearCatastrophe();
   };
 
+  const handleSelectTool = (tool: FieldTool) => {
+    setActiveTool(tool);
+    sceneRef.current?.setFieldTool(tool);
+  };
+
+  const handleChangeBrushRadius = (r: number) => {
+    setBrushRadius(r);
+    sceneRef.current?.setBrushRadius(r);
+  };
+
+  const handleChangeSpawnMorph = (m: CreatureMorph) => {
+    setSpawnMorph(m);
+    sceneRef.current?.setSpawnMorph(m);
+  };
+
+  const handleToggleVision = () => {
+    const next = !visionEnabled;
+    setVisionEnabled(next);
+    sceneRef.current?.setVisionEnabled(next);
+  };
+
+  const handleToggleTrails = () => {
+    const next = !trailsEnabled;
+    setTrailsEnabled(next);
+    sceneRef.current?.setTrailsEnabled(next);
+  };
+
+  const handleToggleAudio = () => {
+    const next = !audioEnabled;
+    setAudioEnabled(next);
+    sceneRef.current?.setAudioEnabled(next);
+  };
+
+  const handleChangeEvolutionParams = (partial: Partial<EvolutionParams>) => {
+    sceneRef.current?.setEvolutionParams(partial);
+  };
+
+  const handleFastForward = () => {
+    sceneRef.current?.fastForward(900);
+  };
+
+  const handleCloneCreature = () => {
+    sceneRef.current?.cloneInspectedCreature(3);
+  };
+
   const handleExportJson = () => {
     const json = buildEvolutionJsonReport(seed, ecosystem, {
       fps: telemetry.fps,
@@ -372,16 +448,6 @@ export default function App() {
   const activeClimate = ecosystem.climate.active;
   const climateMeta = activeClimate !== "none" ? CLIMATE_BANNERS[activeClimate] : null;
 
-  const outputs = useMemo(() => {
-    if (!inspected) return [];
-    return inspected.nodes.filter((n) => n.type === "output");
-  }, [inspected]);
-
-  const enabledConnections = useMemo(() => {
-    if (!inspected) return 0;
-    return inspected.connections.reduce((acc, c) => acc + (c.enabled ? 1 : 0), 0);
-  }, [inspected]);
-
   return (
     <div className="relative h-screen w-screen overflow-hidden select-none">
       {/* Full-bleed WebGL living island viewport */}
@@ -393,13 +459,13 @@ export default function App() {
           Genesis 3D
         </h1>
         <p className="text-xs font-medium text-slate-200/90 tabular-nums">
-          Island #{seed} · Gen {ecosystem.maxGeneration} · {ecosystem.totalCreatures} neural dinosaurs · Click any creature to inspect brain
+          Island #{seed} · Gen {ecosystem.maxGeneration} · {ecosystem.totalCreatures} neural dinosaurs
         </p>
       </header>
 
       {/* Top-center subtle active catastrophe alert badge */}
       {climateMeta && (
-        <div className="pointer-events-none absolute top-5 inset-x-0 z-10 flex justify-center px-4">
+        <div className="pointer-events-none absolute inset-x-0 top-5 z-10 flex justify-center px-4">
           <div
             className={`pointer-events-auto inline-flex items-center gap-2.5 rounded-full border bg-[#081117]/80 px-3.5 py-1.5 text-xs shadow-xl backdrop-blur-md tabular-nums ${climateMeta.accent}`}
           >
@@ -418,144 +484,61 @@ export default function App() {
         </div>
       )}
 
-      {/* Left floating 3D NEAT Neural Brain Inspector (appears on creature click) */}
+      {/* Left floating 3D NEAT Neural Brain Inspector (only when a creature is selected) */}
       {inspected && (
-        <aside className="absolute top-20 left-6 z-10 w-72 rounded-2xl border border-white/14 bg-[#081117]/80 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md">
-          <div className="mb-2.5 flex items-start justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span
-                className="h-2.5 w-2.5 shrink-0 rounded-full ring-2 ring-white/20"
-                style={{ backgroundColor: inspected.colorHex }}
-              />
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-white">{inspected.morphName}</span>
-                  <span className="text-[11px] text-slate-400 tabular-nums">#{inspected.id}</span>
-                </div>
-                <span className="text-[11px] text-slate-400">
-                  {inspected.role === "herbivore" ? "Herbivore" : "Predator"} · Species{" "}
-                  {inspected.speciesId >= 10000
-                    ? `P-${inspected.speciesId - 10000}`
-                    : `H-${inspected.speciesId}`}
-                </span>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleCloseInspector}
-              aria-label="Close neural inspector"
-              className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-white/10 hover:text-white"
-            >
-              <X size={14} />
-            </button>
-          </div>
-
-          <div className="mb-2.5 flex items-center gap-2">
-            <button
-              type="button"
-              disabled={!inspected.alive}
-              onClick={handleToggleFollow}
-              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
-                followSelected
-                  ? "border-teal-300/60 bg-teal-400/20 text-teal-100"
-                  : "border-white/12 bg-white/5 text-slate-200 hover:border-teal-300/40 hover:text-white"
-              } disabled:cursor-not-allowed disabled:opacity-45`}
-            >
-              <Crosshair size={12} />
-              {followSelected ? "Following" : "Follow camera"}
-            </button>
-
-            {!inspected.alive && inspected.fallbackCreatureId !== null && (
-              <button
-                type="button"
-                onClick={handleSelectLineageNext}
-                className="inline-flex items-center gap-1 rounded-xl border border-amber-300/40 bg-amber-400/15 px-2.5 py-1.5 text-[11px] font-medium text-amber-100 transition-colors hover:bg-amber-400/25"
-              >
-                <GitBranch size={12} />
-                Next in lineage
-              </button>
-            )}
-
-            {!inspected.alive && inspected.fallbackCreatureId === null && (
-              <span className="rounded-lg border border-rose-400/30 bg-rose-500/15 px-2 py-1 text-[10.5px] text-rose-200">
-                Deceased
-              </span>
-            )}
-          </div>
-
-          <NeuralBrain3D creature={inspected} />
-
-          <div className="mt-1.5 mb-2.5 flex items-center justify-between text-[10.5px] text-slate-400">
-            <span>Drag brain to orbit</span>
-            <span className="tabular-nums">
-              {inspected.nodes.length} nodes · {enabledConnections} synapses
-            </span>
-          </div>
-
-          {/* Real-time motor outputs */}
-          <div className="mb-2.5 flex flex-col gap-1.5 border-t border-white/10 pt-2">
-            {outputs.map((o) => (
-              <MotorBar key={o.id} label={o.label ?? "Out"} value={o.activation} />
-            ))}
-          </div>
-
-          {/* Vitals */}
-          <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-white/10 pt-2 text-[11px] tabular-nums">
-            <div className="flex justify-between">
-              <span className="text-slate-400">Generation</span>
-              <span className="font-medium text-teal-200">Gen {inspected.generation}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Offspring</span>
-              <span className="font-medium text-white">{inspected.offspringCount}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Energy</span>
-              <span className="font-medium text-white">
-                {Math.round(inspected.energy)}/{inspected.maxEnergy}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Fitness</span>
-              <span className="font-medium text-white">{inspected.fitness.toFixed(1)}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Age</span>
-              <span className="font-medium text-white">{inspected.age.toFixed(1)}s</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Status</span>
-              <span
-                className={`font-medium ${
-                  !inspected.alive
-                    ? "text-rose-300"
-                    : inspected.sleeping
-                      ? "text-sky-300"
-                      : "text-teal-300"
-                }`}
-              >
-                {!inspected.alive ? "Deceased" : inspected.sleeping ? "Sleeping" : "Active"}
-              </span>
-            </div>
-          </div>
-        </aside>
+        <BrainInspectorPanel
+          inspected={inspected}
+          followSelected={followSelected}
+          isExpanded={brainExpanded}
+          onClose={handleCloseInspector}
+          onToggleFollow={handleToggleFollow}
+          onClone={handleCloneCreature}
+          onExpand={() => setBrainExpanded(true)}
+          onSelectLineageNext={handleSelectLineageNext}
+        />
       )}
 
-      {/* Top-right collapsible observatory telemetry, cladogram & climate */}
+      {/* Expanded 3D Neural Studio Modal */}
+      {inspected && brainExpanded && (
+        <BrainModal
+          creature={inspected}
+          visionEnabled={visionEnabled}
+          onToggleVision={handleToggleVision}
+          onClone={handleCloneCreature}
+          onClose={() => setBrainExpanded(false)}
+        />
+      )}
+
+      {/* Top-right compact audio pill + collapsible observatory telemetry */}
       <div className="absolute top-5 right-6 z-10 flex flex-col items-end gap-2">
-        <button
-          type="button"
-          onClick={() => setShowTelemetry((v) => !v)}
-          className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#081117]/72 px-3 py-1.5 text-xs font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-teal-300/45 hover:bg-[#081117]/88"
-        >
-          {showTelemetry ? (
-            <EyeOff size={13} className="text-teal-300" />
-          ) : (
-            <Eye size={13} className="text-teal-300" />
-          )}
-          Observatory
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleToggleAudio}
+            aria-label={audioEnabled ? "Mute procedural audio" : "Enable procedural audio"}
+            title={audioEnabled ? "Mute ambient audio" : "Enable ambient audio"}
+            className={`inline-flex h-[30px] w-[30px] items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+              audioEnabled
+                ? "border-teal-300/50 bg-[#081117]/82 text-teal-200"
+                : "border-white/15 bg-[#081117]/72 text-slate-300 hover:border-teal-300/45 hover:text-white"
+            }`}
+          >
+            {audioEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowTelemetry((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#081117]/72 px-3 py-1.5 text-xs font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-teal-300/45 hover:bg-[#081117]/88"
+          >
+            {showTelemetry ? (
+              <EyeOff size={13} className="text-teal-300" />
+            ) : (
+              <Eye size={13} className="text-teal-300" />
+            )}
+            Observatory
+          </button>
+        </div>
 
         {showTelemetry && (
           <div className="w-[276px] rounded-2xl border border-white/12 bg-[#081117]/78 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md tabular-nums">
@@ -737,6 +720,27 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {/* Bottom-left collapsible Field Lab god tools & Evolution Lab */}
+      <FieldLabDrawer
+        open={labOpen}
+        onToggleOpen={() => setLabOpen((v) => !v)}
+        activeTool={activeTool}
+        onSelectTool={handleSelectTool}
+        brushRadius={brushRadius}
+        onChangeBrushRadius={handleChangeBrushRadius}
+        spawnMorph={spawnMorph}
+        onChangeSpawnMorph={handleChangeSpawnMorph}
+        beaconCount={ecosystem.beacons.length}
+        onClearBeacons={() => sceneRef.current?.clearBeacons()}
+        evolutionParams={ecosystem.evolutionParams}
+        onChangeEvolutionParams={handleChangeEvolutionParams}
+        onFastForward={handleFastForward}
+        visionEnabled={visionEnabled}
+        onToggleVision={handleToggleVision}
+        trailsEnabled={trailsEnabled}
+        onToggleTrails={handleToggleTrails}
+      />
 
       {/* Bottom-center oceanic observatory control dock */}
       <div className="pointer-events-none absolute inset-x-0 bottom-5 z-10 flex justify-center px-4">

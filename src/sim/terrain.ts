@@ -220,3 +220,88 @@ export function generateIsland(seed: number, config: TerrainConfig = {}): Terrai
     classifyBiome,
   };
 }
+
+/** Sculpt terrain elevation and oasis fertility in place while preserving submerged ocean rim. */
+export function sculptTerrain(
+  terrain: TerrainData,
+  worldX: number,
+  worldZ: number,
+  radius: number,
+  deltaHeight: number,
+  fertilityDelta = 0,
+): boolean {
+  const { resolution, worldSize, seaLevel, maxElevation, heights, biomes, fertility } = terrain;
+  if (radius <= 0) return false;
+
+  const half = worldSize * 0.5;
+  const step = worldSize / (resolution - 1);
+  const minGx = Math.max(0, Math.floor((worldX - radius + half) / step));
+  const maxGx = Math.min(resolution - 1, Math.ceil((worldX + radius + half) / step));
+  const minGz = Math.max(0, Math.floor((worldZ - radius + half) / step));
+  const maxGz = Math.min(resolution - 1, Math.ceil((worldZ + radius + half) / step));
+
+  let changed = false;
+  const maxHeight = maxElevation + 2.5;
+  const minHeight = -5.5;
+
+  for (let gz = minGz; gz <= maxGz; gz++) {
+    const wz = -half + gz * step;
+    const nz = Math.abs(wz / half);
+    for (let gx = minGx; gx <= maxGx; gx++) {
+      const wx = -half + gx * step;
+      const nx = Math.abs(wx / half);
+      // Keep outer ocean perimeter strictly submerged and untouched
+      if (nx > 0.88 || nz > 0.88) continue;
+
+      const dist = Math.hypot(wx - worldX, wz - worldZ);
+      if (dist >= radius) continue;
+
+      const u = dist / radius;
+      const falloff = (1 - u * u) * (1 - u * u);
+      const idx = gz * resolution + gx;
+      const prevH = heights[idx];
+      const nextH = Math.max(minHeight, Math.min(maxHeight, prevH + deltaHeight * falloff));
+
+      if (Math.abs(nextH - prevH) > 1e-4) {
+        heights[idx] = nextH;
+        changed = true;
+      }
+
+      if (nextH <= seaLevel + 0.35) {
+        if (fertility[idx] !== 0) {
+          fertility[idx] = 0;
+          changed = true;
+        }
+      } else {
+        const seedFert = prevH <= seaLevel + 0.35 && nextH > seaLevel + 0.35 ? 0.35 : fertility[idx];
+        const nextF = Math.max(0, Math.min(1, seedFert + fertilityDelta * falloff));
+        if (Math.abs(nextF - fertility[idx]) > 1e-4) {
+          fertility[idx] = nextF;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (!changed) return false;
+
+  // Refresh affected biome classifications including 1-cell border for accurate slopes
+  const bMinX = Math.max(0, minGx - 1);
+  const bMaxX = Math.min(resolution - 1, maxGx + 1);
+  const bMinZ = Math.max(0, minGz - 1);
+  const bMaxZ = Math.min(resolution - 1, maxGz + 1);
+
+  for (let gz = bMinZ; gz <= bMaxZ; gz++) {
+    for (let gx = bMinX; gx <= bMaxX; gx++) {
+      const idx = gz * resolution + gx;
+      const hL = heights[gz * resolution + Math.max(0, gx - 1)];
+      const hR = heights[gz * resolution + Math.min(resolution - 1, gx + 1)];
+      const hD = heights[Math.max(0, gz - 1) * resolution + gx];
+      const hU = heights[Math.min(resolution - 1, gz + 1) * resolution + gx];
+      const slope = Math.hypot((hR - hL) / (2 * step), (hU - hD) / (2 * step));
+      biomes[idx] = terrain.classifyBiome(heights[idx], slope);
+    }
+  }
+
+  return true;
+}
